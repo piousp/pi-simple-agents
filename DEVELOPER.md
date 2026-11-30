@@ -54,30 +54,40 @@ import { createAgentRegistry } from "../src/agent-registry.ts";
   capturing costs nothing unless a peek window renders it. Every field of `TranscriptState` and of each
   `TranscriptEntry` variant is `readonly`. `TranscriptSink.snapshot()` returns the live state itself, not
   a copy: the reducer never mutates, so the reference's identity is the transcript's version (it changes
-  exactly when a fold changes the state, and `tool_execution_update` leaves it alone). `pushEntry`
-  computes how many head entries to evict and builds the new array with a single `slice`.
-  A text or thinking accumulator that grows past `SEGMENT_SPLIT_CHARS` (2000) is closed as one entry
-  at the position `segmentCut(acc)` returns, and the rest stays in `currentText`/`currentThinking`.
-  The cut is after the last `\n` at or beyond `MIN_SEGMENT_CHARS` (half the split size), else after
-  the last space or tab there, else at the end of the accumulator (URLs, JSON and base64 have no
-  safe boundary). The entry is an exact prefix of the accumulator, `chars` grows by the cut length
-  only, and there is one push per event. `TranscriptState.textSplit`/`thinkingSplit` record that a
-  split already stored part of the block, so `text_end`/`thinking_end` with an empty accumulator do
-  not append their `content` a second time. The flags hold until the next `*_end` of the same block
-  or the `message_end`. `message_end` closes any open text or thinking run and stores its partial
-  text, so an errored or retried message does not paste its partial onto the retry or drop the
-  next block. Providers emit no `*_end` when a message fails mid-block; the agent loop always emits
-  `message_end`. Internally `appendDelta`, `finalizeRun` and the two private accessors `runOf` and
-  `withRun` serve text and thinking alike; a no-op (empty delta, nothing open) returns the same
-  state object.
-- `src/peek-window.ts` — the `/subagents peek` overlay: pure `buildPeekLines` (transcript tail —
-  text, 5-line thinking cap, tool starts/ends, elision, frozen settled result), the
-  `PeekOverlayComponent` (owns the 250 ms pulse that stops itself once the job settles), and
-  `createPeekManager` (fire-and-forget `ctx.ui.custom` fullscreen overlay — one mode, no
-  window-size toggle — warn-path on rejection, and a frame whose header is followed by the job's
-  model ref on a dim line of its own). Structural `Peek*` theme/keybindings/tui subsets keep it
-  testable without pi-tui. Rendering is cached on two levels: `createEntryWrapCache()` and a per-frame
-  cache inside the component (see [Peek window caches](#peek-window-caches)).
+  exactly when a fold changes the state, and `tool_execution_update` leaves it alone).
+  Model v2 (1.6.0): one entry mirrors one message BLOCK — a whole assistant text block, a whole
+  thinking block, or one tool call — so the peek window renders the agent's output instead of a
+  preview log. `messageBlocks` keeps only the `text`/`thinking`/`toolCall` blocks of a
+  `message_end` message, in the model's own order; empty text and redacted (empty) thinking are
+  skipped. A `tool` entry is `{ toolCallId, label, result? }` (`label` from `formatToolCall`), and
+  the result lands in it by `toolCallId` — the LAST unresolved match, so parallel calls of one tool
+  each keep their own outcome, while an unknown id or a re-sent result is identity — which makes
+  "running" the absence of `result` instead of a second entry. `toolResultText` keeps the whole
+  result: a string as it is, a block list (bare or under `content`) joined by newlines with images
+  marked `[image]`, anything else its JSON. `text_end`/`thinking_end` are identity now: the block,
+  not the delta run, is what the transcript stores, so the deltas only feed
+  `currentText`/`currentThinking` (the live display tail, which a `message_end` clears).
+  `pushEntry` stamps a monotonic `seq` (`dropped + entries.length`, monotonic across head
+  evictions) and hands every append — and every tool result — to `applyBudget`, the one rule that
+  decides how many head entries to evict (see
+  [Peek window: transcript budget and history paging](#peek-window-transcript-budget-and-history-paging)).
+- `src/peek-window.ts` — the `/subagents peek` overlay: pure `buildPeekLines` (the live view: one
+  block of lines per transcript entry — text whole, thinking whole or a one-line marker, a tool call
+  as `▸ label · duration` plus its indented result or a `▪ result (N lines)` line — then the live
+  streaming tails, the elision line and the frozen settled result), the `PeekOverlayComponent`
+  (owns the 250 ms pulse that stops itself once the job settles, the scroll offset, its own Ctrl+T
+  thinking flag, and the loaded history pages), and `createPeekManager` (fire-and-forget
+  `ctx.ui.custom` fullscreen overlay — one mode, no window-size toggle — warn-path on rejection, and
+  a frame whose header is followed by the job's model ref on a dim line of its own). Structural
+  `Peek*` theme/keybindings/tui subsets keep it testable without pi-tui. Rendering is cached on two
+  levels: `createEntryWrapCache()` and a per-frame cache inside the component (see
+  [Peek window caches](#peek-window-caches)); scroll-back into the child session file enters through
+  `PeekOverlayDeps.history`, built once per open by `PeekManagerDeps.createHistory`.
+- `src/session-history.ts` — read-only backwards pager over a child session's persisted JSONL
+  (`HISTORY_BLOCK_BYTES`, 64 KiB blocks walked towards byte zero with a UTF-8 edge guard, each block
+  replayed through the live reducer so history and live entries share one shape), plus
+  `resolveSessionHistoryFile`, which turns the path a launch predicted into the file the run
+  actually wrote.
 - `src/session-reconcile.ts` — pure reconciliation of a session's subagent spend from disk
   (backing `/subagents session`): structural shapes for pi `.jsonl` entries, ports of pi's
   `getSessionStats`/`getUsageCostBreakdown`/`computeCacheWaste`, and `buildSubagentSessionReport`
@@ -680,7 +690,7 @@ runs on every bind, not just the ones this package intentionally triggers.
 
 ```typescript
 const DEFAULT_TIMEOUT_MS = 600_000; // 10 min
-const MAX_TIMEOUT_MS = 7_200_000;   // 2h ceiling
+const MAX_TIMEOUT_MS = 86_400_000;  // 24h ceiling
 
 function resolveTimeoutMs(value: unknown): number;
 ```
@@ -695,7 +705,7 @@ intent to run long is honored up to the ceiling). Anything else (non-number, `<=
 is enforced here and by `isValidTimeoutMs` (the relaunch-time predicate documented below), which
 share `isPositiveFiniteNumber` so the shape rule has one definition; every layer that can set
 `timeoutMs` (frontmatter, settings, invocation)
-inherits the same 2-hour ceiling for free.
+inherits the same 24-hour ceiling for free.
 
 ## isValidTimeoutMs
 
@@ -851,7 +861,7 @@ interface AgentRegistry {
   /** Async, TTL-cached (5s, inherited from the underlying loaders),
       in-flight-deduped, never rejects. Updates the peek snapshot for `cwd`
       on completion. */
-  load(cwd: string): Promise<LoadedAgents>;
+  load(cwd: string, opts?: AgentRegistryLoadOptions): Promise<LoadedAgents>;
   /** Sync, zero I/O. Last COMPLETED load for exactly this cwd, or undefined.
       May be arbitrarily stale; freshness is driven by load() callers. */
   peek(cwd: string): LoadedAgents | undefined;
@@ -871,6 +881,10 @@ deliberate, one implementation, YAGNI), runs `discoverAgents` and `loadSettings`
 `Promise.all` (both are independent I/O and neither rejects, so there's no fail-fast reason to
 serialize them), applies `applyOverrides`, stores the result keyed by `cwd` in an internal
 snapshot map (for `peek`), and returns it.
+
+`load(cwd, opts)` takes an optional `projectTrusted`: only `true` reads the `<ancestor>/.pi/agents`
+directories from `cwd` up to the repository root and composes them ahead of `agentsDir`, nearest
+first and deduped first-wins, so a project agent shadows a user agent of the same name.
 
 `peek(cwd)` is purely synchronous/zero-I/O: it returns the last COMPLETED `load(cwd)` result for
 that exact `cwd`, or `undefined` if none completed yet — used by the extension's `renderCall`
@@ -1282,7 +1296,7 @@ recently *started* call, which may already have ended), the history capped to th
 report `jobNotFoundText`, the single shared wording that `describeCancelResult`'s `not-found` case also uses.
 Since 1.3.0 bare `status`/`cancel`/`peek` carry `id?: string` and auto-select like `peek` does. Since 1.4.0 `steer`/`followUp` carry `id?: string` plus `message: string`, parsed deterministically: two or more remaining tokens are id-then-message (whitespace runs collapse via the `/\s+/` split), a single token is the message and the target auto-resolves (active jobs only, like bare `cancel` — a one-token message with an explicit id is not expressible), and zero tokens is a usage error. Since 1.5.0 `retry`/`continue` carry `id?: string` with the first-token-is-the-id rule of `cancel` (extra tokens ignored; bare auto-resolves from the relaunch candidates on disk). `describeInjectResult` mirrors `describeCancelResult` for the injection guard chain (`not-found`/`not-running`/`cancelling`/`not-live` warnings, `failed` on a throwing live session) and reports a successful injection's SDK disposition (`queued`/`handled`) verbatim as an info notify.
 
-The relaunch helpers are pure text, like everything else in the module. `resolveRelaunchTarget` resolves retry/continue targets from the `SubagentRelaunchCandidate[]` built by `buildRelaunchCandidates` (`src/session-reconcile.ts`) with one precedence — explicit token (runId or jobId, matched against the whole candidate list) > exactly one candidate > several (ambiguous: an id must be picked) > none — while `buildRelaunchCandidatesText` renders the one-line-per-candidate ambiguity listing (`runId (jobId) · agent · status · task preview`, the status words being `failed`/`errored`/`cancelled`/`interrupted`) under a verb-shaped header (`Several retryable|continuable runs — specify an id:`). The text helpers (`relaunchNotFoundText`, `notContinuableText`, `consumedOrphanText`, `noTaskText`, `agentNameNotOnDiskText`) cover each explicit-id precondition. The bare/auto candidate sets differ by verb: bare retry excludes candidates settled as `cancelled` (user intent), bare continue excludes candidates with no `sessionFile` — and, in symmetry with retry, also runs settled as `cancelled`; `notContinuableText` can therefore only fire on an explicit continue id. `isContinuable`/`isConsumedOrphan` are the shared pool predicates (continue-worthiness; consumed-once-in-this-session, matching the wiring's consumed segments by `runIdDirName`), and `buildRelaunchResultText` renders the completed-relaunch success text for either verb, including the cancelled note both verbs show for an explicit id on a cancelled run and the out-of-range degrade note naming the recorded fields the wiring dropped (`droppedFields`, from `outOfRangeRelaunchFields`: maxTurns outside 1..100, timeoutMs non-positive/above the 2h ceiling — the launch then runs without them and the agent's own value applies).
+The relaunch helpers are pure text, like everything else in the module. `resolveRelaunchTarget` resolves retry/continue targets from the `SubagentRelaunchCandidate[]` built by `buildRelaunchCandidates` (`src/session-reconcile.ts`) with one precedence — explicit token (runId or jobId, matched against the whole candidate list) > exactly one candidate > several (ambiguous: an id must be picked) > none — while `buildRelaunchCandidatesText` renders the one-line-per-candidate ambiguity listing (`runId (jobId) · agent · status · task preview`, the status words being `failed`/`errored`/`cancelled`/`interrupted`) under a verb-shaped header (`Several retryable|continuable runs — specify an id:`). The text helpers (`relaunchNotFoundText`, `notContinuableText`, `consumedOrphanText`, `noTaskText`, `agentNameNotOnDiskText`) cover each explicit-id precondition. The bare/auto candidate sets differ by verb: bare retry excludes candidates settled as `cancelled` (user intent), bare continue excludes candidates with no `sessionFile` — and, in symmetry with retry, also runs settled as `cancelled`; `notContinuableText` can therefore only fire on an explicit continue id. `isContinuable`/`isConsumedOrphan` are the shared pool predicates (continue-worthiness; consumed-once-in-this-session, matching the wiring's consumed segments by `runIdDirName`), and `buildRelaunchResultText` renders the completed-relaunch success text for either verb, including the cancelled note both verbs show for an explicit id on a cancelled run and the out-of-range degrade note naming the recorded fields the wiring dropped (`droppedFields`, from `outOfRangeRelaunchFields`: maxTurns outside 1..100, timeoutMs non-positive/above the 24h ceiling — the launch then runs without them and the agent's own value applies).
 
 `buildSubagentSessionText` backs `/subagents session`: it renders a `SubagentSessionReport`
 (see `src/session-reconcile.ts` below) in the layout of pi's own `/session` command — token totals
@@ -1498,10 +1512,12 @@ value, emitted on every change. Three decisions keep it cheap and honest:
 
 - `createEntryWrapCache()` returns `{ lines(seq, content, width), prune(firstSeq), clear(), size() }`;
   `lines` returns `readonly string[]`.
-  It holds the wrapped lines of `text` and `thinking` entries, keyed by `seq` for one width at a time
-  (a width change clears it) and checked against the entry's content. Tool entries are one line and
-  depend on prefs and theme, so they never go through it; the live `currentText`/`currentThinking`
-  tails are wrapped on every frame. Returned arrays are shared and must not be mutated.
+  It holds the wrapped lines of every entry that has text to wrap — `text`, `thinking`, and a tool
+  entry's `result.content` — keyed by `seq` for one width at a time (a width change re-wraps) and
+  checked against the entry's content. A tool result is wrapped at the indented width
+  (`width - RESULT_INDENT`), which the stored width distinguishes; the live
+  `currentText`/`currentThinking` tails carry no seq and are wrapped on every frame. Returned arrays
+  are shared and must not be mutated.
   `wrapLines` drops the empty last line that wrapping produces when the content ends in `\n`, so an
   entry cut right after a newline renders like the uncut text. A closed entry that really ends in a
   newline loses that blank line too.
@@ -1509,27 +1525,74 @@ value, emitted on every change. Three decisions keep it cheap and honest:
   `buildPeekLines` passes `UNCACHED_WRAP` (it wraps without storing), so its signature and output are
   unchanged, and the component passes its cache. The scroll cap comes from the private
   `scrollCapOf(body)`; `peekScrollCap` no longer exists. The elapsed bucket and the settled check use
-  `isSettled`, exported from `src/background-jobs.ts`. The component
-  prunes the cache to `entries[0].seq` after each build (and clears it when there is no transcript),
-  so head eviction cannot make it grow.
-- `thinkingKeptLines` walks the thinking segments from the last one and stops wrapping once it has
-  the last `THINKING_TAIL_LINES` lines; older segments yield `[]`. The `… ` marker still sits on the
-  first visible line of the oldest kept segment.
+  `isSettled`, exported from `src/background-jobs.ts`. The component prunes the cache to the OLDEST
+  seq it rendered — `min(transcript.entries[0].seq, historyEntries[0].seq)`, whichever of the two
+  exists — after each build (and clears it when neither does), so head eviction and prepended history
+  both keep it bounded.
 - `assemblePeekFrame(job, fullBody, dropped, now, theme, width, offset)` is everything `buildPeekLines`
   does after `buildFullBody`: scroll slice, elision line, settled result, header and footer. It copies
   the body before adding lines, so a cached or shared array is never mutated. `buildPeekLines` is
   `buildFullBody` plus this; `render()` calls `buildFullBody` once, derives the scroll cap from it
   and clamps the offset, then assembles.
 - Frame key: `FrameKey` is `job.id`, the reference of `job.state`, the reference of
-  `job.progress.usage`, the transcript snapshot's reference, `hideThinking`, `toolsExpanded`,
+  `job.progress.usage`, the transcript snapshot's reference, the loaded history length and its
+  `reachedStart` flag, `hideThinking` (the window's own flag, not the pref), `toolsExpanded`,
   the scroll offset, the elapsed bucket and the theme reference. The bucket is `"settled"` once the
   job has `settledAt`, else `floor((now - startedAt) / 1000)`. `render(width)` returns a copy of the
   cached lines when the key and the width match; `invalidate()` drops both the frame and the wrap cache.
   Prefs and theme changes reach the output through the key; they invalidate the wrap cache only
-  through `invalidate()`.
+  through `invalidate()`. A Ctrl+T press drops the cached frame explicitly, because the flip happens
+  outside the prefs the key reads.
 - The 250 ms pulse (`tick`) computes the key for an active job and calls `requestRender` only when it
   differs from the last rendered one, then reschedules. An idle job therefore repaints once per
   elapsed second. A settled or pruned job gets one final render and the pulse stops.
+
+### Peek window: transcript budget and history paging
+
+- `applyBudget(state)` (`src/transcript.ts`) is the one eviction rule, shared by every path that
+  changes the stored size: a `pushEntry` append, and a tool result landing in the entry of its call.
+  It walks the head while the ring is over `MAX_TRANSCRIPT_ENTRIES` (2000) or over
+  `MAX_TRANSCRIPT_CHARS` (512 000), and the walk stops at the LAST entry (`entries.length - k > 1`
+  is the guard): the newest entry is never evicted, even when it alone exceeds the character budget,
+  so `chars` may pass the cap by that one entry's stored size (`storedChars` — content length, or
+  label plus result length for a tool entry; numeric fields never count). `dropped` counts the
+  evicted entries and is never decremented, and `seq` stays monotonic because `pushEntry` derives it
+  from `dropped + entries.length`.
+- `expectedChildSessionFile(callerSessionFile, runId, resultIndex = 0)` (`src/subagent-session.ts`)
+  is the path a launch PREDICTS: `<childDir>/session.jsonl`, the convention
+  `createSubagentSessionManager`'s `atPath` branch writes. The launch records it on the job
+  (`JobSnapshot.sessionFile`), so a consumer derives the child's history from what the launch
+  already knew instead of waiting for the run to report where it ended up. It is a prediction, not a
+  read-back: a forked or seeded child (`defaultContext: "forked"`, or `/subagents continue`'s
+  `seedFile`) has the SDK name its own file inside that same directory
+  (`<timestamp>_<sessionId>.jsonl`), and neither file exists yet at launch time — so the directory
+  is the accurate part. `resolveSessionHistoryFile(expectedPath)` (`src/session-history.ts`) uses the
+  predicted file when it is a regular file and the newest `*.jsonl` of its directory otherwise;
+  `undefined` means there is nothing to page.
+- Pager to component. `extensions/index.ts`'s `createHistory(job)` returns a lazily resolved
+  `SessionHistory`: the resolver runs on the FIRST page request, not at open, so a file the run
+  writes after the window opened is still found. `maybeLoadHistory()` is the only request site, and
+  it is reached from `stepScroll` only when the offset moves towards the past and lands at the scroll
+  cap (one key step, one page key, or the mouse wheel); one page is in flight at a time, and the
+  first page asks for `skipFromEnd = transcript.entries.length` (the entries memory covers) while
+  later pages ask with `0`, because the pager owns the cursor from then on. Nothing is requested when
+  `dropped === 0` and no page has been asked for yet: the file then holds nothing memory does not
+  already have.
+  `applyPage()` prepends the drafts, numbering them DOWNWARD from `watermark()` —
+  `transcript.entries[0].seq`, or `dropped` when the ring is empty — so loaded seqs are disjoint from
+  the in-memory ones and stable across renders, which is what keeps the wrap cache (keyed by seq)
+  valid. The lines a prepend added are measured at the last render's width (`addedLines()` diffs
+  `buildFullBody`) and applied by the next render as `pendingShift`, so the reader keeps the line they
+  were on instead of the view jumping; `historyReachedStart` then stops the elision count at zero for
+  entries — once the file's start is reached no older entry exists, whatever the ring counted — while
+  the body lines elided by the scroll slice keep being added to it. A page that lands after
+  `dispose()` is dropped, so a closed window never renders again.
+- The pager's own degradations are part of its contract, documented at the top of
+  `src/session-history.ts`: tool durations are not persisted in the JSONL (history entries carry no
+  `durationMs`), a page boundary can split a call from its result (the call then renders
+  unresolved), and the file and the live transcript are read at different instants, so entries
+  appended between the two reads can be seen twice or not at all. The pager never re-reads a prefix it
+  already covered.
 
 ### src/job-widget.ts
 
@@ -1972,6 +2035,12 @@ function childSessionDir(
   resultIndex: number,
 ): string | undefined;
 
+function expectedChildSessionFile(
+  callerSessionFile: string | undefined,
+  runId: string,
+  resultIndex?: number,
+): string | undefined;
+
 function createSubagentSessionManager<S>(
   agent: Pick<AgentConfig, "name" | "defaultContext">,
   callerSessionFile: string | undefined,
@@ -2025,6 +2094,14 @@ nested-agent tool call's child session against: when a session file exists at th
 attribute the run's cost to its real model instead of a generic bucket. `runId` is the subagent
 tool call's own `toolCallId`; `resultIndex` is always `0` now (the module constant `RUN_INDEX =
 0`, see `runSingleTask` below), since a job runs exactly one task.
+
+`expectedChildSessionFile(callerSessionFile, runId, resultIndex = DEFAULT_RUN_INDEX)` is
+`join(childSessionDir(...), "session.jsonl")`, or `undefined` for an unpersisted caller session. It
+exists for consumers that need a child's history from disk before the run has reported where it
+ended up — the peek window's pager is the only one today — and it is a PREDICTION: a forked or
+seeded child names its own file in that same directory. See
+[Peek window: transcript budget and history paging](#peek-window-transcript-budget-and-history-paging)
+for the resolution rule that covers both cases.
 
 `createSubagentSessionManager` decides which manager backs a subagent's session. When a
 `seedFile` is set (ONLY the `/subagents continue` path, `src/task-runner.ts`), it takes
@@ -2083,9 +2160,13 @@ Builds the `subagent` tool's description shown to the model. No agents → exact
 base description + `"Available agents:"` + one `- name: description` line per agent, sorted by
 name for determinism (`readdirSync` order isn't guaranteed), each description `trim()`med (a
 non-string description, e.g. from a hand-edited override file, is treated as empty rather than
-throwing). Computed once, at extension registration time, against `process.cwd()` — the SDK has no
-API to re-describe an already-registered tool, so agents added or renamed while pi is running don't
-appear until restart. Pure.
+throwing). Built once at extension registration time against `process.cwd()` — global agents only,
+because there is no session context yet and therefore no project trust to read — and rebuilt on
+`session_start` with that session's trust (`registry.load(ctx.cwd, { projectTrusted:
+ctx.isProjectTrusted?.() === true })`). The host upserts tools by name, so the refresh never leaves a
+window without the `subagent` tool, and the setup registration is the fallback for a host that never
+emits `session_start`; an agent added or renamed mid-session still waits for the next session start.
+Pure.
 
 `SUBAGENT_JOB_DESCRIPTION` is the `subagent_job` tool's static description: the seven actions,
 which two are read-only, and that the five interventions carry no per-job cap, with the

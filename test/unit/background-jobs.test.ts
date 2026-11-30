@@ -72,6 +72,27 @@ test("start: returns a running snapshot with a sequential id and copied tasks", 
   assert.equal(job2.id, "S1002");
 });
 
+test("start: a launch's session file reaches the snapshot, and an absent one leaves no property behind", () => {
+  const { registry } = harness();
+  const task = { agent: "scout", task: "find x" };
+  // A known literal in childSessionDir's own convention
+  // (<parent-without-ext>/<runId>/run-<N>/session.jsonl): the registry copies
+  // the path its launch computed, it never derives one itself.
+  const sessionFile = "/sessions/parent/scout-1/call-a/run-0/session.jsonl";
+  try {
+    const withFile = registry.start({ runId: "r1", task, sessionFile, run: () => new Promise(() => {}) });
+    assert.equal(withFile.sessionFile, sessionFile);
+    assert.equal(registry.get(withFile.id)?.sessionFile, sessionFile);
+
+    // Absent, not present-and-undefined: a memory-only caller keeps the
+    // snapshot's shape exactly as it was before the field existed.
+    const withoutFile = registry.start({ runId: "r2", task, run: () => new Promise(() => {}) });
+    assert.ok(!("sessionFile" in withoutFile));
+  } finally {
+    registry.shutdown();
+  }
+});
+
 test("start: calls run exactly once, asynchronously, with a non-aborted signal", async () => {
   const { registry } = harness();
   let calls = 0;
@@ -435,7 +456,12 @@ test("getTranscript: every started job gets a transcript; events fed through the
     task: { agent: "scout", task: "x" },
     run: (io) => {
       transcript = io.transcript;
-      transcript.onSessionEvent(asEvent({ type: "tool_execution_start", toolCallId: "t1", toolName: "read", args: { path: "a.ts" } }));
+      // v2: the transcript mirrors message blocks, so the tool call arrives in
+      // the message that requested it, not in its own start event.
+      transcript.onSessionEvent(asEvent({
+        type: "message_end",
+        message: { content: [{ type: "toolCall", id: "t1", name: "read", arguments: { path: "a.ts" } }] },
+      }));
       return new Promise(() => {});
     },
   });
@@ -446,7 +472,7 @@ test("getTranscript: every started job gets a transcript; events fed through the
   assert.ok(snapshot);
   assert.equal(snapshot.entries.length, 1);
   const entry = snapshot.entries[0];
-  assert.equal(entry && entry.kind === "tool-start" ? entry.label : undefined, "read a.ts");
+  assert.equal(entry && entry.kind === "tool" ? entry.label : undefined, "read a.ts");
 
   assert.equal(registry.getTranscript("S9999"), undefined); // unknown id
 });
@@ -466,7 +492,15 @@ test("transcript: feeding session events does NOT add any onChange emissions (no
   const events: AgentSessionEvent[] = [
     asEvent({ type: "message_update", message: {}, assistantMessageEvent: { type: "text_delta", delta: "hi", partial: {} } }),
     asEvent({ type: "message_update", message: {}, assistantMessageEvent: { type: "text_end", content: "hi", partial: {} } }),
-    asEvent({ type: "tool_execution_start", toolCallId: "t1", toolName: "read", args: { path: "a.ts" } }),
+    asEvent({
+      type: "message_end",
+      message: {
+        content: [
+          { type: "text", text: "hi" },
+          { type: "toolCall", id: "t1", name: "read", arguments: { path: "a.ts" } },
+        ],
+      },
+    }),
     asEvent({ type: "tool_execution_end", toolCallId: "t1", toolName: "read", result: "ok", isError: false }),
   ];
   const run = (io: JobIo, feed: boolean): Promise<AgentRunResult> => {

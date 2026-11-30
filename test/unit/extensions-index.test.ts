@@ -16,6 +16,7 @@ import { SUBAGENT_JOB_TOOL_NAME } from "../../src/extension-binding.ts";
 import { SUBAGENT_JOB_DESCRIPTION } from "../../src/tool-description.ts";
 import { buildSubagentResultText } from "../../src/render-result.ts";
 import { childSessionDir } from "../../src/subagent-session.ts";
+import type { SessionHistory } from "../../src/session-history.ts";
 import type { AgentConfig } from "../../src/agents.ts";
 import type { AgentRegistryPaths } from "../../src/agent-registry.ts";
 function makeTmpDir(): string {
@@ -111,7 +112,7 @@ function fakeAgentSession(finalText: string) {
   };
 }
 
-function fakeExecuteCtx(overrides: { hasUI?: boolean; signal?: AbortSignal; cwd?: string; sessionFile?: string } = {}) {
+function fakeExecuteCtx(overrides: { hasUI?: boolean; signal?: AbortSignal; cwd?: string; sessionFile?: string; isProjectTrusted?: () => boolean } = {}) {
   const notifications: Array<{ message: string; type?: string }> = [];
   const setStatusCalls: Array<{ key: string; text: string | undefined }> = [];
   return {
@@ -119,6 +120,10 @@ function fakeExecuteCtx(overrides: { hasUI?: boolean; signal?: AbortSignal; cwd?
     mode: "tui" as const,
     hasUI: overrides.hasUI ?? true,
     signal: overrides.signal,
+    // Host trust switch for project-local `.pi/agents` discovery; absent in
+    // the fakes that predate it, which reads as "no trust" exactly as the
+    // host's own untrusted default does.
+    isProjectTrusted: overrides.isProjectTrusted,
     // sessionFile feeds the retry/continue tool path, whose first guard is a
     // persisted caller session; undefined = not persisted yet.
     sessionManager: { getSessionFile: () => overrides.sessionFile, getEntries: () => [] },
@@ -133,13 +138,14 @@ function fakeExecuteCtx(overrides: { hasUI?: boolean; signal?: AbortSignal; cwd?
   };
 }
 
-function fakeCommandCtx(overrides: { hasUI?: boolean; sessionFile?: string; entries?: unknown[] } = {}) {
+function fakeCommandCtx(overrides: { hasUI?: boolean; sessionFile?: string; entries?: unknown[]; cwd?: string; isProjectTrusted?: () => boolean } = {}) {
   const notifications: Array<{ message: string; type?: string }> = [];
   const setStatusCalls: Array<{ key: string; text: string | undefined }> = [];
   return {
     hasUI: overrides.hasUI ?? true,
     signal: undefined,
-    cwd: process.cwd(),
+    cwd: overrides.cwd ?? process.cwd(),
+    isProjectTrusted: overrides.isProjectTrusted,
     // /subagents session reads the session through the same interface the
     // real host ctx exposes; undefined = not persisted yet. getEntries
     // feeds the Main Session block; default empty (host sessions start
@@ -232,7 +238,7 @@ test("SubagentParams: has tools/skills keys and requires agent/task", () => {
 // so it must not change even though its TS source does. Regenerated for
 // 1.0.0's required agent/task, no `tasks` key.
 test("SubagentParams: emitted JSON schema is pinned", () => {
-  assert.equal(JSON.stringify(SubagentParams), "{\"type\":\"object\",\"required\":[\"agent\",\"task\"],\"properties\":{\"agent\":{\"type\":\"string\"},\"task\":{\"type\":\"string\"},\"model\":{\"type\":\"string\",\"description\":\"Optional model override in \\\"provider/modelId\\\" form (e.g. \\\"anthropic/claude-opus-4-8\\\"). Takes precedence over the agent's configured model.\"},\"tools\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional tool whitelist for this invocation only. Replaces the agent's configured tools entirely (no merge). pi tool names, including MCP tools as mcp__<server>__<tool>; `*` matches any characters (e.g. mcp__mde-build__*). Claude Code tool-name aliases are not mapped here.\"},\"skills\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional skill whitelist for this invocation only. Replaces the agent's configured skills entirely (no merge).\"},\"thinking\":{\"type\":\"string\",\"description\":\"Optional per-invocation thinking-level override (e.g. \\\"off\\\", \\\"minimal\\\", \\\"low\\\", \\\"medium\\\", \\\"high\\\", \\\"xhigh\\\", \\\"max\\\"). Takes precedence over the agent's configured thinking level. An unrecognized level is warned and ignored at run time, falling back to the agent's configured level. Omit to inherit.\"},\"maxTurns\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100,\"description\":\"Optional per-invocation maxTurns override (1-100). Limits the number of model turns (one turn = one model response + its tool batch) before the run settles as an error. Takes precedence over the agent's configured maxTurns. Omit to inherit.\"},\"timeoutMs\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":7200000,\"description\":\"Optional per-invocation timeout override, in milliseconds (max 7200000, i.e. 2 hours — values above this are clamped with a warning). Limits how long the run's prompt execution may take before it settles as an error. Takes precedence over the agent's configured timeoutMs. Omit to inherit.\"}}}");
+  assert.equal(JSON.stringify(SubagentParams), "{\"type\":\"object\",\"required\":[\"agent\",\"task\"],\"properties\":{\"agent\":{\"type\":\"string\"},\"task\":{\"type\":\"string\"},\"model\":{\"type\":\"string\",\"description\":\"Optional model override in \\\"provider/modelId\\\" form (e.g. \\\"anthropic/claude-opus-4-8\\\"). Takes precedence over the agent's configured model.\"},\"tools\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional tool whitelist for this invocation only. Replaces the agent's configured tools entirely (no merge). pi tool names, including MCP tools as mcp__<server>__<tool>; `*` matches any characters (e.g. mcp__mde-build__*). Claude Code tool-name aliases are not mapped here.\"},\"skills\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional skill whitelist for this invocation only. Replaces the agent's configured skills entirely (no merge).\"},\"thinking\":{\"type\":\"string\",\"description\":\"Optional per-invocation thinking-level override (e.g. \\\"off\\\", \\\"minimal\\\", \\\"low\\\", \\\"medium\\\", \\\"high\\\", \\\"xhigh\\\", \\\"max\\\"). Takes precedence over the agent's configured thinking level. An unrecognized level is warned and ignored at run time, falling back to the agent's configured level. Omit to inherit.\"},\"maxTurns\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100,\"description\":\"Optional per-invocation maxTurns override (1-100). Limits the number of model turns (one turn = one model response + its tool batch) before the run settles as an error. Takes precedence over the agent's configured maxTurns. Omit to inherit.\"},\"timeoutMs\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":86400000,\"description\":\"Optional per-invocation timeout override, in milliseconds (max 86400000, i.e. 24 hours — values above this are clamped with a warning). Limits how long the run's prompt execution may take before it settles as an error. Takes precedence over the agent's configured timeoutMs. Omit to inherit.\"}}}");
 });
 
 // (a)
@@ -1275,7 +1281,7 @@ test("wiring: /subagents cancel on a real running job, then /subagents clear, th
 // Command ctx with the custom() seam the peek handler opens its overlay
 // through: every call is recorded with its factory and options, and the
 // returned promise stays pending until the test resolves it via its gate.
-function fakePeekCommandCtx(overrides: { mode?: string; hasUI?: boolean } = {}) {
+function fakePeekCommandCtx(overrides: { mode?: string; hasUI?: boolean; sessionFile?: string } = {}) {
   const notifications: Array<{ message: string; type?: string }> = [];
   const customCalls: Array<{ factory: Function; options: any }> = [];
   const customGates: Array<(value: undefined) => void> = [];
@@ -1284,7 +1290,7 @@ function fakePeekCommandCtx(overrides: { mode?: string; hasUI?: boolean } = {}) 
     hasUI: overrides.hasUI ?? true,
     signal: undefined,
     cwd: process.cwd(),
-    sessionManager: { getSessionFile: () => undefined },
+    sessionManager: { getSessionFile: () => overrides.sessionFile },
     ui: {
       notify: (message: string, type?: string) => notifications.push({ message, type }),
       setWidget: (_key: string, _lines: unknown, _opts?: unknown) => {},
@@ -1352,6 +1358,7 @@ test("wiring: /subagents peek with a single running job mounts the fullscreen ov
 
   // Mount through the captured factory with fake TUI/keybindings: the fresh
   // component must render non-empty, width-fitting lines with a footer.
+  // (This test drives no keys: every action reports false.)
   const component = ctx.customCalls[0].factory(
     { requestRender: () => {} },
     fakeTheme,
@@ -1374,7 +1381,7 @@ test("wiring: /subagents peek with a single running job mounts the fullscreen ov
   await settleRunningJob(pi, jobId);
 });
 
-test("wiring: peek render prefs read the host settings and the TUI tool-expansion state on every render", async (t) => {
+test("wiring: peek thinking seeds from the host setting once, tool expansion is read on every render", async (t) => {
   const fixture = makeAgentFixture(t);
   const pi = makeFakePi();
   (pi as any).getSettings = () => ({ hideThinkingBlock: true });
@@ -1389,40 +1396,148 @@ test("wiring: peek render prefs read the host settings and the TUI tool-expansio
   const jobId = (result.details as { jobId: string }).jobId;
   await waitUntil(() => listeners.length > 0);
 
-  // Same dispatch order a real run produces: a thinking delta, then a tool
-  // executes and finishes.
-  emit([
-    { type: "message_update", message: {}, assistantMessageEvent: { type: "thinking_delta", delta: "secret hunch", partial: {} } },
-    { type: "tool_execution_start", toolCallId: "t1", toolName: "read", args: { path: "a.ts" } },
-    { type: "tool_execution_end", toolCallId: "t1", result: "file contents", isError: false },
-  ]);
-
+  // Mount through the peek command first, then stream: the window reads the
+  // transcript on every render, so the events can arrive after it opens.
   await pi.commands.get("subagents")!.handler("peek", ctx as any);
   assert.equal(ctx.customCalls.length, 1);
 
+  // Ctrl+T is the window's own toggle now, so the fake keybindings report the
+  // host action instead of a raw byte: the test drives the real handler.
   const component = ctx.customCalls[0].factory(
     { requestRender: () => {} },
     fakeTheme,
-    { matches: () => false },
+    { matches: (_data: string, action: string) => action === "app.thinking.toggle" },
     () => ctx.customGates[0](undefined),
-  ) as { render(width: number): string[]; dispose(): void };
+  ) as { render(width: number): string[]; handleInput(data: string): void; dispose(): void };
 
-  const hidden = component.render(80).join("\n");
-  assert.doesNotMatch(hidden, /secret hunch/); // hideThinkingBlock=true from the host settings
-  assert.doesNotMatch(hidden, /file contents/); // getToolsExpanded=false: results collapsed
-  assert.match(hidden, /\u25b8 read/); // collapsed tools keep their start line
+  // Cleanup on EVERY path: a failing assertion must not leave the component's
+  // pulse scheduled and the job unsettled, which keeps the event loop alive and
+  // hangs the whole file's runner instead of reporting one failure.
+  try {
+    // Same dispatch order a real run produces: the message arrives as content
+    // blocks (thinking + toolCall), then the tool finishes. The delta only
+    // feeds the live display tail, so the thinking block is the final content.
+    emit([
+      { type: "message_update", message: {}, assistantMessageEvent: { type: "thinking_delta", delta: "hunch one", partial: {} } },
+      {
+        type: "message_end",
+        message: {
+          role: "assistant",
+          provider: "anthropic",
+          usage: { input: 7, output: 3, cacheRead: 0, cacheWrite: 0, cost: { total: 0.005 } },
+          content: [
+            { type: "thinking", thinking: "hunch one\nhunch two" },
+            { type: "toolCall", id: "t1", name: "read", arguments: { path: "a.ts" } },
+          ],
+        },
+      },
+      { type: "tool_execution_end", toolCallId: "t1", result: "file contents", isError: false },
+    ]);
 
-  // Flip both prefs: the same component instance renders differently on the
-  // next frame (prefs are read live on every render, never cached).
-  (pi as any).getSettings = () => ({});
-  (ctx.ui as any).getToolsExpanded = () => true;
-  const shown = component.render(80).join("\n");
-  assert.match(shown, /secret hunch/);
-  assert.match(shown, /file contents/);
+    const hidden = component.render(80).join("\n");
+    // hideThinkingBlock=true seeds the window hidden: a hidden thinking entry
+    // keeps one dim marker line carrying its first line, never the rest.
+    assert.match(hidden, /\u2026 hunch one/);
+    assert.doesNotMatch(hidden, /hunch two/);
+    assert.doesNotMatch(hidden, /file contents/); // getToolsExpanded=false: results collapsed
+    assert.match(hidden, /\u25b8 read/); // collapsed tools keep their start line
 
-  // Clean teardown (same hygiene as the other peek wiring tests).
-  component.dispose();
-  await settleRunningJob(pi, jobId);
+    // Tool expansion is still read live: flipping the TUI state changes the
+    // next frame of the very same instance.
+    (ctx.ui as any).getToolsExpanded = () => true;
+    assert.match(component.render(80).join("\n"), /file contents/);
+
+    // Thinking no longer follows the host setting: the window seeded once at
+    // mount, so a later getSettings() moves nothing.
+    (pi as any).getSettings = () => ({});
+    assert.doesNotMatch(component.render(80).join("\n"), /hunch two/);
+
+    // Ctrl+T flips the window's own state, and only that.
+    component.handleInput("ctrl+t");
+    assert.match(component.render(80).join("\n"), /hunch two/);
+  } finally {
+    component.dispose();
+    await settleRunningJob(pi, jobId);
+  }
+});
+
+// T52
+test("wiring: /subagents peek pages the job's child session file and builds no pager for a run without one", async (t) => {
+  const fixture = makeAgentFixture(t);
+  const pi = makeFakePi();
+  const { session, listeners } = hangingStreamingSession();
+  const modelRuntime = { isUsingSubscription: () => false, getModel: () => ({ fake: true }) } as unknown as ModelRuntime;
+  const createSession = async () => ({ session } as any);
+  await extensionFactory(pi as unknown as ExtensionAPI, () => Promise.resolve(modelRuntime), createSession, fixture.paths);
+
+  // The caller session IS persisted, so the launch predicts a child file under
+  // <parent-without-ext>/<runId>/run-0/. A seeded or forked child writes its own
+  // name inside that directory instead, so only the directory part holds: the
+  // layer is the file that is actually there.
+  const parentSessionFile = path.join(fixture.cwd, "2026-01-01T00-00-00-000Z_main.jsonl");
+  fs.writeFileSync(parentSessionFile, "{}\n", "utf8");
+  const childDir = path.join(fixture.cwd, "2026-01-01T00-00-00-000Z_main", "call-peek", "run-0");
+  fs.mkdirSync(childDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(childDir, "2026-01-01T00-00-05-000Z_child.jsonl"),
+    [
+      JSON.stringify({ type: "session", version: 3, id: "s-child", timestamp: "2026-01-01T00:00:00.000Z", cwd: fixture.cwd }),
+      JSON.stringify({
+        type: "message",
+        id: "m1",
+        parentId: null,
+        timestamp: "2026-01-01T00:00:00.000Z",
+        message: { role: "assistant", content: [{ type: "text", text: "older child line" }], timestamp: 1 },
+      }),
+    ].join("\n") + "\n",
+    "utf8",
+  );
+
+  const persisted = fakePeekCommandCtx({ sessionFile: parentSessionFile });
+  const result = await pi.tool.execute("call-peek", { agent: "scout", task: "stream for peek" }, undefined, undefined, persisted as any);
+  const jobId = (result.details as { jobId: string }).jobId;
+  await waitUntil(() => listeners.length > 0);
+
+  await pi.commands.get("subagents")!.handler("peek", persisted as any);
+  assert.equal(persisted.customCalls.length, 1);
+  const component = persisted.customCalls[0].factory(
+    { requestRender: () => {} },
+    fakeTheme,
+    { matches: () => false },
+    () => persisted.customGates[0](undefined),
+  ) as unknown as { render(width: number): string[]; dispose(): void; deps: { history?: SessionHistory } };
+  try {
+    const history = component.deps.history;
+    assert.ok(history, "peek must page the child session file the run wrote");
+    assert.deepEqual(await history.page(0, 10), {
+      entries: [{ kind: "text", content: "older child line" }],
+      reachedStart: true,
+    });
+  } finally {
+    component.dispose();
+    await settleRunningJob(pi, jobId);
+  }
+
+  // A memory-only caller session predicts no child file at all: the window
+  // gets no pager and degrades to scrolling the transcript alone.
+  const memoryOnly = fakePeekCommandCtx();
+  const second = await pi.tool.execute("call-memory", { agent: "scout", task: "stream for peek" }, undefined, undefined, memoryOnly as any);
+  const secondJobId = (second.details as { jobId: string }).jobId;
+  await waitUntil(() => listeners.length === 2);
+  await pi.commands.get("subagents")!.handler("peek", memoryOnly as any);
+  assert.equal(memoryOnly.customCalls.length, 1);
+  const plain = memoryOnly.customCalls[0].factory(
+    { requestRender: () => {} },
+    fakeTheme,
+    { matches: () => false },
+    () => memoryOnly.customGates[0](undefined),
+  ) as unknown as { render(width: number): string[]; dispose(): void; deps: { history?: SessionHistory } };
+  try {
+    assert.equal(plain.deps.history, undefined);
+  } finally {
+    plain.dispose();
+    await settleRunningJob(pi, secondJobId);
+  }
 });
 
 // (e)
@@ -1911,6 +2026,68 @@ test("subagent tool: the call's own model override wins over the parent's ref in
   assert.equal((ack.details as { task: { model?: string } }).task.model, "zprov/zmodel");
 
   await waitUntil(() => pi.sentMessages.length > 0); // settle hygiene
+});
+
+// --- the job's expected child session file (JobSnapshot.sessionFile) ---
+
+// The child's session file follows from what the launch already knows (the
+// caller's session file, the runId, the fixed run index), so the job records it
+// instead of waiting for a settled run to report one: /subagents peek can page
+// the history from disk while the job is still running.
+test("wiring: a launched job records the expected child session file, and only for a persisted caller", async (t) => {
+  const fixture = makeAgentFixture(t);
+  const pi = makeFakePi();
+  const modelRuntime = { isUsingSubscription: () => false, getModel: () => ({ fake: true }) } as unknown as ModelRuntime;
+  // One hanging session per run: each cancelled job then resolves its own
+  // prompt and really settles (a shared fake would leave one hanging).
+  const createSession = async () => ({ session: hangingStreamingSession().session } as any);
+  await extensionFactory(pi as unknown as ExtensionAPI, () => Promise.resolve(modelRuntime), createSession, fixture.paths);
+
+  const dir = makeSessionDir(t);
+  const callerFile = path.join(dir, "session.jsonl");
+  fs.writeFileSync(callerFile, sessionJsonLine(sessionHeaderEntry), "utf8");
+
+  // The snapshot exactly as /subagents peek reads it: through the getJob
+  // accessor the peek command hands its own overlay component.
+  const peekSnapshot = async (jobId: string): Promise<JobSnapshot | undefined> => {
+    const ctx = fakePeekCommandCtx();
+    await pi.commands.get("subagents")!.handler(`peek ${jobId}`, ctx as any);
+    const component = ctx.customCalls[0].factory(
+      { requestRender: () => {} },
+      fakeTheme,
+      { matches: () => false },
+      () => ctx.customGates[0](undefined),
+    ) as unknown as { deps: { getJob: () => JobSnapshot | undefined }; dispose(): void };
+    try {
+      return component.deps.getJob();
+    } finally {
+      component.dispose();
+    }
+  };
+
+  const jobIds: string[] = [];
+  try {
+    const persisted = await pi.tool.execute("call-expected-file", { agent: "scout", task: "x" }, undefined, undefined, fakeExecuteCtx({ cwd: fixture.cwd, sessionFile: callerFile }));
+    jobIds.push((persisted.details as { jobId: string }).jobId);
+    const memoryOnly = await pi.tool.execute("call-memory-only", { agent: "scout", task: "x" }, undefined, undefined, fakeExecuteCtx({ cwd: fixture.cwd }));
+    jobIds.push((memoryOnly.details as { jobId: string }).jobId);
+
+    // A worked literal in the convention, not a value recomputed the way the
+    // wiring computes it: <parent-without-ext>/<runId>/run-0/session.jsonl.
+    const persistedSnapshot = await peekSnapshot(jobIds[0]);
+    assert.equal(persistedSnapshot?.sessionFile, path.join(dir, "session", "call-expected-file", "run-0", "session.jsonl"));
+    // …which is exactly the directory childSessionDir names for this runId.
+    assert.equal(persistedSnapshot?.sessionFile, path.join(childSessionDir(callerFile, "call-expected-file", 0)!, "session.jsonl"));
+
+    // No persisted caller session: no path, and no key at all (scroll-back from
+    // the in-memory transcript only — absence is not an error).
+    const memorySnapshot = await peekSnapshot(jobIds[1]);
+    assert.ok(memorySnapshot !== undefined);
+    assert.equal("sessionFile" in memorySnapshot, false);
+  } finally {
+    for (const id of jobIds) await pi.commands.get("subagents")!.handler(`cancel ${id}`, fakeCommandCtx());
+    await waitUntil(() => pi.sentMessages.length >= jobIds.length, 2000);
+  }
 });
 
 // A relaunch has to record the model ref too: handleRelaunch's JobActionContext
@@ -3008,4 +3185,127 @@ test("subagent_job execute: retry relaunches through the tool, and a repeated re
 
   // Both relaunches settle, so neither job is left running past the test.
   await waitUntil(() => pi.sentMessages.length >= 2);
+});
+
+// --- project agent discovery: trust reaches the registry ---
+
+// Hermetic project fixture: a repo root inside the fixture home, marked by an
+// empty `.git` directory — findProjectAgentsDirs ends its ancestor walk there,
+// and without the marker the walk would run up to the filesystem root — with
+// one agent that exists ONLY in this project's `.pi/agents`.
+function makeProjectAgentFixture(t: { after: (fn: () => void) => void }, homeDir: string): string {
+  const projectDir = fs.mkdtempSync(path.join(homeDir, "project-"));
+  fs.mkdirSync(path.join(projectDir, ".git"));
+  fs.mkdirSync(path.join(projectDir, ".pi", "agents"), { recursive: true });
+  fs.writeFileSync(
+    path.join(projectDir, ".pi", "agents", "project-scout.md"),
+    "---\nname: project-scout\ndescription: project-only scout for trust tests\n---\n",
+    "utf8",
+  );
+  t.after(() => fs.rmSync(projectDir, { recursive: true, force: true }));
+  return projectDir;
+}
+
+test("subagent tool: a trusted project's agent (only in <cwd>/.pi/agents) resolves and launches", async (t) => {
+  const fixture = makeAgentFixture(t);
+  const projectDir = makeProjectAgentFixture(t, fixture.homeDir);
+  const pi = makeFakePi();
+  const { launches, createSession } = relaunchLaunchCapture();
+  await extensionFactory(pi as unknown as ExtensionAPI, undefined, createSession, fixture.paths);
+
+  const result = await pi.tool.execute(
+    "call-trusted",
+    { agent: "project-scout", task: "x" },
+    undefined,
+    undefined,
+    fakeExecuteCtx({ cwd: projectDir, isProjectTrusted: () => true }),
+  );
+
+  // Resolution succeeded: the call reached the launch and acknowledged it
+  // under the project agent's name (an unknown agent returns isError with
+  // resolveAgent's message instead).
+  assert.equal(result.isError, false);
+  assert.match(result.content[0].text, /^Started background subagent job S\d+:\n- project-scout: x$/m);
+  await waitUntil(() => launches.length > 0);
+  assert.equal(launches.length, 1);
+  await waitUntil(() => pi.sentMessages.length > 0); // the job settled
+});
+
+test("subagent tool: an untrusted project's agent stays undiscovered — unknown-agent error, no project agent in the list", async (t) => {
+  const fixture = makeAgentFixture(t);
+  const projectDir = makeProjectAgentFixture(t, fixture.homeDir);
+  const captured = await loadExtension(undefined, fixture.paths);
+
+  const result = await captured.execute(
+    "call-untrusted",
+    { agent: "project-scout", task: "x" },
+    undefined,
+    undefined,
+    fakeExecuteCtx({ cwd: projectDir, isProjectTrusted: () => false }),
+  );
+
+  // Exact text: the available list names the global agent alone, so the
+  // project agent is absent from discovery, not merely unresolved.
+  assert.equal(result.isError, true);
+  assert.equal(result.content[0].text, "Unknown agent: project-scout. Available agents: scout");
+});
+
+test("session_start: a trusted session re-registers the subagent tool with the project agent in its description", async (t) => {
+  const fixture = makeAgentFixture(t);
+  const projectDir = makeProjectAgentFixture(t, fixture.homeDir);
+  const pi = makeFakePi();
+  await extensionFactory(pi as unknown as ExtensionAPI, undefined, undefined, fixture.paths);
+
+  // Setup-time registration has no context yet, so it carries the global
+  // agents alone: the project agent arrives with the session_start refresh.
+  assert.doesNotMatch(pi.tool.description, /project-scout/);
+
+  const handler = pi.handlers.get("session_start");
+  assert.ok(handler, "expected a session_start handler to be registered");
+  await handler({ type: "session_start", reason: "startup" }, fakeCommandCtx({ cwd: projectDir, isProjectTrusted: () => true }));
+
+  assert.match(pi.tool.description, /^- project-scout: project-only scout for trust tests$/m);
+  assert.match(pi.tool.description, /^- scout: hermetic fixture scout for wiring tests$/m);
+});
+
+test("session_start: an untrusted session's refresh keeps the project agent out of the description", async (t) => {
+  const fixture = makeAgentFixture(t);
+  const projectDir = makeProjectAgentFixture(t, fixture.homeDir);
+  const pi = makeFakePi();
+  await extensionFactory(pi as unknown as ExtensionAPI, undefined, undefined, fixture.paths);
+
+  const handler = pi.handlers.get("session_start");
+  assert.ok(handler, "expected a session_start handler to be registered");
+  await handler({ type: "session_start", reason: "startup" }, fakeCommandCtx({ cwd: projectDir, isProjectTrusted: () => false }));
+
+  assert.doesNotMatch(pi.tool.description, /project-scout/);
+  assert.match(pi.tool.description, /^- scout: hermetic fixture scout for wiring tests$/m);
+});
+
+test("wiring: /subagents retry resolves a project agent when the invoking context reports the project trusted", async (t) => {
+  const fixture = makeAgentFixture(t);
+  const projectDir = makeProjectAgentFixture(t, fixture.homeDir);
+  const pi = makeFakePi();
+  const { launches, createSession } = relaunchLaunchCapture();
+  await extensionFactory(pi as unknown as ExtensionAPI, undefined, createSession, fixture.paths);
+
+  const dir = makeSessionDir(t);
+  const parentFile = rlParentFile(dir, [
+    rlAckEntry("S2010", "call-p", "project-scout", "do the project thing"),
+    rlCompletionEntry("S2010", "call-p", "failed", "project-scout", "do the project thing"),
+  ]);
+
+  const ctx = fakeCommandCtx({ cwd: projectDir, sessionFile: parentFile, isProjectTrusted: () => true });
+  await pi.commands.get("subagents")!.handler("retry", ctx);
+
+  const notification = ctx.notifications.at(-1)!;
+  // A launch means the relaunch's own registry load saw the project agent;
+  // without trust the same command answers "Unknown agent: project-scout"
+  // as a warning and launches nothing.
+  assert.equal(notification.type, "info");
+  assert.match(notification.message, /^Retrying project-scout as job S\d+ \(runId retry-call-p-1\)/);
+  await waitUntil(() => launches.length > 0);
+  assert.equal(launches.length, 1);
+  assert.equal(launches[0].promptArgs.at(-1), "do the project thing");
+  await waitUntil(() => pi.sentMessages.length > 0); // the relaunched job settled
 });

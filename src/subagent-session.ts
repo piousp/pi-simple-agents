@@ -25,6 +25,17 @@ const MAX_LITERAL_NESTING_DEPTH = 4;
 
 const RUN_SEGMENT_PATTERN = /\/run-\d+/g;
 
+// The file name the child's own session manager persists under a run
+// directory. Single source of truth for the two places that must agree on it:
+// the manager this module builds (createSubagentSessionManager, factory.atPath)
+// and the path a launch can predict up front (expectedChildSessionFile).
+const SESSION_FILE_NAME = "session.jsonl";
+
+// childSessionDir's run index for one job running one task: the "run-0"
+// segment. Mirrors RUN_INDEX in src/task-runner.ts, which cannot be imported
+// here because that module imports this one.
+const DEFAULT_RUN_INDEX = 0;
+
 function nestingDepth(sessionFile: string): number {
   return (sessionFile.match(RUN_SEGMENT_PATTERN) ?? []).length;
 }
@@ -88,6 +99,31 @@ export function childSessionDir(
   const anchor = truncateAtDepth(callerSessionFile, MAX_LITERAL_NESTING_DEPTH);
   const collapsedHash = createHash("sha1").update(`${callerSessionFile}\0${sanitizedRunId}`).digest("hex").slice(0, 16);
   return join(anchor, `deep-${collapsedHash}`, `run-${resultIndex}`);
+}
+
+/**
+ * The file a run's child session is EXPECTED to persist at, derived at launch:
+ * <childSessionDir>/session.jsonl. That is the convention this package writes
+ * and src/session-reconcile.ts reads, so a consumer that needs a child's
+ * history from disk (the peek overlay) can derive it from what the launch
+ * already knew — the caller's session file, the runId and the run index —
+ * instead of waiting for the run to report where it ended up.
+ *
+ * "Expected" is deliberate: the path is predicted, not read back. A forked or
+ * seeded child (defaultContext "forked", or the continue path's seedFile) lets
+ * the SDK name its own file inside that same directory
+ * (<fileTimestamp>_<sessionId>.jsonl), so for those runs the directory is the
+ * accurate part of the prediction. Returns undefined when the caller's own
+ * session is not persisted: there is no parent path to nest under, and the
+ * child's history lives in memory only.
+ */
+export function expectedChildSessionFile(
+  callerSessionFile: string | undefined,
+  runId: string,
+  resultIndex: number = DEFAULT_RUN_INDEX,
+): string | undefined {
+  const childDir = childSessionDir(callerSessionFile, runId, resultIndex);
+  return childDir === undefined ? undefined : join(childDir, SESSION_FILE_NAME);
 }
 
 // Keeps the segment well under NAME_MAX regardless of how long the host's
@@ -176,7 +212,7 @@ export function createSubagentSessionManager<S>(
   return buildOrFallback(
     cwd,
     factory,
-    () => factory.atPath(join(childDir, "session.jsonl"), cwd),
+    () => factory.atPath(join(childDir, SESSION_FILE_NAME), cwd),
     `${agent.name}: failed to persist subagent session — falling back to in-memory`,
   );
 }

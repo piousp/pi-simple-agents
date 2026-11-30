@@ -6,7 +6,7 @@ Detailed usage notes for pi-simple-agents. The short introduction lives in [READ
 
 Agents are defined as Markdown files with YAML frontmatter. Each file describes an agent: its name, which tools it can use, which model runs it, and the system prompt that defines its behavior.
 
-pi-simple-agents looks for these files in `~/.pi/agent/agents/` and exposes them as the `subagent` tool.
+pi-simple-agents looks for these files in `~/.pi/agent/agents/` and exposes them as the `subagent` tool. When the project is trusted, it also discovers `<project>/.pi/agents` — from the working directory up to the repository root, nearest first, and a project agent shadows a user agent of the same name.
 
 ## Directory-style agents
 
@@ -82,7 +82,7 @@ Invocation-level `thinking` takes precedence over the agent's configured value (
 subagent agent: "scout", task: "Find all functions that use fetch() in src/", timeoutMs: 120000
 ```
 
-Invocation-level `timeoutMs` takes precedence over the agent's configured value (frontmatter or settings-level `agentOverrides`), and over the 10-minute default when nothing else sets it. A value above the 2-hour ceiling (`7200000` ms) is **clamped** to that ceiling with a `console.warn`, not rejected. A non-number, `<= 0`, `NaN`, or `Infinity` value is warned and falls back to the 10-minute default. On expiry, the run settles as an error (`"timed out after <N>ms"`) and any partial output is discarded.
+Invocation-level `timeoutMs` takes precedence over the agent's configured value (frontmatter or settings-level `agentOverrides`), and over the 10-minute default when nothing else sets it. A value above the 24-hour ceiling (`86400000` ms) is **clamped** to that ceiling with a `console.warn`, not rejected. A non-number, `<= 0`, `NaN`, or `Infinity` value is warned and falls back to the 10-minute default. On expiry, the run settles as an error (`"timed out after <N>ms"`) and any partial output is discarded.
 
 ## Background jobs
 
@@ -162,6 +162,18 @@ The model ref is truncated to 32 cells, so the elapsed column at the end of the 
 
 It disappears automatically once nothing is running. This is how you keep track of a job that outlives whatever else the conversation moves on to: the same thing `/subagents list` shows on demand, kept visible without asking.
 
+### The peek window (`/subagents peek`)
+
+`/subagents peek [id]` opens a fullscreen live view of one job. The body is rendered per entry, in the order the model produced it: an assistant text block whole, a thinking block whole, and a tool call as `▸ <label> · <duration>` followed by the tool's output. Nothing is cut to a preview: a 2000-line build log is all there, and the window shows the last screenful of it. A call that has not returned yet shows its call line alone — running is simply the absence of a result, and the duration joins the line once the result carries one. Tool output is expanded or collapsed by the same `Ctrl+O` toggle the main view uses; collapsed, each result becomes one dim `▪ result (N lines)` line and the call line stays.
+
+`Ctrl+T` (`app.thinking.toggle`) toggles thinking inside the window: hidden, a thinking block is one dim `… <first line>` marker; shown, it is the whole block. The window seeds that state from the session's `hideThinkingBlock` when it opens and owns it from then on. The toggle never writes the setting, never moves the main view, and is not remembered: the next open seeds again from whatever the setting says at that point.
+
+The footer always advertises the key (` Esc/q close · Ctrl+T thinking`), and adds `· ↑/↓ scroll` once the body is taller than the window. Scrolling moves through the whole body, and what sits above the window is summarized in one dim `… (+N earlier)` line that counts both the entries the in-memory transcript dropped and, while scrolled, the body lines above the viewport.
+
+Scrolling past the oldest entry the transcript still holds in memory pages older history out of the run's persisted child session file, 25 entries at a time, replayed through the same reducer the live stream used, so history and live entries render alike. Once the start of that file is reached nothing older exists, so the line stops counting missing entries, whatever the ring buffer dropped; while scrolled above the body slice it still counts the lines above the viewport. A run with no persisted session (an in-memory caller session) or a job that has not written its file yet keeps the window on what memory holds: scroll-back stops at the buffer boundary, with no warning, no error and no missing feature shown.
+
+The in-memory transcript is bounded twice, at 2000 entries and at 512 000 characters, evicting the oldest first. The newest entry survives even when it alone exceeds the character budget — it is exactly what the reader is watching — so the stored total can pass 512 000 by that one entry's own size. Paging is what keeps that bound from being the end of the story.
+
 ### Expanding a job's result (Ctrl+O)
 
 A background job shows up as **two** separate blocks in the transcript, each collapsible/expandable independently, both styled and behaving like a native tool result (same themed background, same `toolTitle` header convention, individually clickable to toggle):
@@ -219,7 +231,7 @@ field instead, once the job settles, alongside the run itself at `details.run`.
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `name` | string | — **(required)** | Agent name. Used to reference it in `subagent`. |
-| `description` | string | — **(required)** | Short description visible in the UI. Also used to build the `subagent` tool's description shown to the model (a `name: description` line per discovered agent), computed once when the pi session starts: agents added or renamed while pi is running aren't reflected until restart. |
+| `description` | string | — **(required)** | Short description visible in the UI. Also used to build the `subagent` tool's description shown to the model (a `name: description` line per discovered agent), rebuilt when the session starts with that session's project trust: agents added or renamed while pi is running aren't reflected until the next start. |
 | `tools` | list | `[]` | Tools the agent is allowed to use, by exact name. Comma-separated in YAML. Accepts pi tool names, MCP tools as `mcp__<server>__<tool>` (see [MCP tools in subagents](#mcp-tools-in-subagents)), or Claude Code tool names (see [Claude Code compatibility](#claude-code-compatibility)). |
 | `disallowedTools` | list | `[]` | Tools the agent is denied, applied after `tools`. Comma-separated in YAML. Same name compatibility as `tools`. Forwarded to the SDK as `excludeTools`. |
 | `model` | string | *inherited from parent session* | Model to use, in `provider/modelId` form, e.g. `openrouter/gpt-4o`. Also accepted: `inherit` (same as omitting the field). Strict validation at run time: a well-formed but unknown model makes the run fail; a bare alias (no `/`) is an invalid value and also fails the run. |
@@ -232,7 +244,7 @@ field instead, once the job settles, alongside the run itself at `details.run`.
 | `thinking` | string | *inherited* | Thinking budget level: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. |
 | `skills` | list | *inherited* | Explicit whitelist of skills to load, matched by exact, case-sensitive name against the inherited set. When set, overrides automatic inheritance; requested names with no match produce a warning per run. Setting `skills` together with `inheritSkills: false` is contradictory config: it produces a warning and the filter is ignored. **Limitation:** the filter narrows *which* skills are available, but still doesn't preload the named skills' content into the subagent's context. This is not the same as Claude Code's skill-preload semantics. |
 | `maxTurns` | integer 1–100 | *no limit* | Max number of model turns (one model response + its batch of tool calls = 1 turn) before the run settles as an error (`"reached maxTurns limit of N"`) and the session is aborted. Out-of-range or non-integer values (≤ 0, > 100, `NaN`, `Infinity`, non-integer like 2.5) are warned and ignored, falling back to no limit. |
-| `timeoutMs` | number (ms) | `600000` (10 min) | Bounds how long a subagent run may take before it's aborted. A value above the 2-hour ceiling (`7200000` ms) is clamped to it with a warning. A non-number, `<= 0`, `NaN`, or `Infinity` value falls back to the 10-minute default with a warning. On expiry, the run settles as an error (`"timed out after <N>ms"`) and any partial output is discarded. |
+| `timeoutMs` | number (ms) | `600000` (10 min) | Bounds how long a subagent run may take before it's aborted. A value above the 24-hour ceiling (`86400000` ms) is clamped to it with a warning. A non-number, `<= 0`, `NaN`, or `Infinity` value falls back to the 10-minute default with a warning. On expiry, the run settles as an error (`"timed out after <N>ms"`) and any partial output is discarded. |
 
 ## MCP tools in subagents
 
@@ -360,7 +372,7 @@ Use either the `pi-simple-agents.agentOverrides` or `subagents.agentOverrides` k
 
 > `model` must be a well-formed `provider/modelId` reference, or `"inherit"` (same as omitted). Validation is strict: a non-string value is warned and dropped at load; a bare alias (no `/`) or a well-formed but unknown model makes the run fail with a clear error — there is no silent fallback to the session default.
 
-> `timeoutMs` (number, milliseconds) bounds how long a subagent run may take before it's aborted. It can be set at any layer: frontmatter, settings-level `agentOverrides`, or per invocation (see [Overriding timeoutMs per invocation](#overriding-timeoutms-per-invocation)). Default when unset: `600000` (10 minutes). A ceiling of `7200000` ms (2 hours) applies everywhere: a finite value above it is clamped to the ceiling with a `console.warn`, not rejected. An invalid value (`0`, negative, `NaN`, `Infinity`, or a non-numeric value from raw JSON) falls back to the default with a `console.warn`. On expiry, the run settles as an error (`"timed out after <N>ms"`) and any partial output is discarded: it is not returned as a truncated success. The example above raises `planner`'s timeout to 30 minutes for a heavy-thinking, long-running agent. It bounds only the model/prompt execution phase: session creation and resource-loader setup happen before the timer starts and are not covered.
+> `timeoutMs` (number, milliseconds) bounds how long a subagent run may take before it's aborted. It can be set at any layer: frontmatter, settings-level `agentOverrides`, or per invocation (see [Overriding timeoutMs per invocation](#overriding-timeoutms-per-invocation)). Default when unset: `600000` (10 minutes). A ceiling of `86400000` ms (24 hours) applies everywhere: a finite value above it is clamped to the ceiling with a `console.warn`, not rejected. An invalid value (`0`, negative, `NaN`, `Infinity`, or a non-numeric value from raw JSON) falls back to the default with a `console.warn`. On expiry, the run settles as an error (`"timed out after <N>ms"`) and any partial output is discarded: it is not returned as a truncated success. The example above raises `planner`'s timeout to 30 minutes for a heavy-thinking, long-running agent. It bounds only the model/prompt execution phase: session creation and resource-loader setup happen before the timer starts and are not covered.
 
 ### Precedence rules
 

@@ -121,8 +121,8 @@ that single call, so pass one [ONLY] at the user's explicit request.
   warned and ignored for that call.
 - **`maxTurns`**: integer 1 to 100. One turn is a model response plus its tool calls. Overflow
   settles the run as an error.
-- **`timeoutMs`**: positive milliseconds, 10-minute default; values above 7,200,000 clamp to the
-  2-hour ceiling. Expiry settles the run as an error.
+- **`timeoutMs`**: positive milliseconds, 10-minute default; values above 86,400,000 clamp to the
+  24-hour ceiling. Expiry settles the run as an error.
 
 Precedence for all six: invocation > settings `agentOverrides` > agent frontmatter > session
 default.

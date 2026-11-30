@@ -4,6 +4,7 @@ import {
   buildPeekLines,
   PeekOverlayComponent,
   createPeekManager,
+  type EntryWrapCache,
   type PeekKeybindings,
   type PeekManagerUi,
   type PeekOverlayDeps,
@@ -14,7 +15,8 @@ import type { TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui"
 import { formatRunUsage } from "../../src/usage.ts";
 import { WARN_PREFIX } from "../../src/warn.ts";
 import type { JobSnapshot } from "../../src/background-jobs.ts";
-import { applySessionEvent, initialTranscriptState, SEGMENT_SPLIT_CHARS, type EntryDraft, type TranscriptEntry, type TranscriptState } from "../../src/transcript.ts";
+import type { HistoryPage, SessionHistory } from "../../src/session-history.ts";
+import { type EntryDraft, type TranscriptEntry, type TranscriptState } from "../../src/transcript.ts";
 
 const theme: PeekTheme = { fg: (c, t) => `<${c}>${t}</${c}>` };
 
@@ -55,8 +57,6 @@ function state(
     currentThinking: opts.currentThinking ?? "",
     dropped: opts.dropped ?? 0,
     chars: 0,
-    textSplit: false,
-    thinkingSplit: false,
   };
 }
 
@@ -116,7 +116,7 @@ test("buildPeekLines: status colors — running accent, completed success, faile
   assert.match(failed, /<error>failed<\/error>/);
 });
 
-test("buildPeekLines: thinking entries render only the last 5 display lines with an ellipsis marker", () => {
+test("buildPeekLines: a thinking entry renders its whole block, dim, with no line cap and no marker", () => {
   const transcript = state([
     entry({ kind: "text", content: "before" }),
     entry({ kind: "thinking", content: lines(8, "thought") }),
@@ -124,28 +124,29 @@ test("buildPeekLines: thinking entries render only the last 5 display lines with
   const linesOut = buildPeekLines(runningJob(), transcript, 1_000, theme, 80);
   const body = linesOut.slice(1, -1).join("\n");
 
-  assert.match(body, /thought 8/); // the newest thinking line survives
-  assert.match(body, /\u2026/); // the first visible tail line is marked
-  assert.doesNotMatch(body, /thought 1\b/); // older thinking lines are gone
-  assert.doesNotMatch(body, /thought 3\b/); // lines 1..3 dropped, 4..8 kept
-  const thoughtLines = linesOut.filter((l) => l.includes("thought"));
-  assert.equal(thoughtLines.length, 5);
+  assert.match(body, /thought 1\b/); // no tail cap any more: the block starts where it starts
+  assert.match(body, /thought 8/);
+  assert.equal(linesOut.filter((l) => l.includes("thought")).length, 8);
+  const first = linesOut.find((l) => l.includes("thought 1"))!;
+  assert.match(first, /<dim>/);
+  assert.doesNotMatch(first, /\u2026/); // shown whole: no ellipsis marker
 });
 
-test("buildPeekLines: text entries and tool entries render in order", () => {
+test("buildPeekLines: text and tool entries render in order, each tool as its call plus its whole result", () => {
   const transcript = state([
     entry({ kind: "text", content: "reading now" }),
-    entry({ kind: "tool-start", toolCallId: "t1", label: "read a.ts" }),
-    entry({ kind: "tool-end", toolCallId: "t1", ok: true, summary: "contents of a.ts" }),
-    entry({ kind: "tool-end", toolCallId: "t2", ok: false, summary: "no such file" }),
+    entry({ kind: "tool", toolCallId: "t1", label: "read a.ts", result: { ok: true, content: "contents of a.ts" } }),
+    entry({ kind: "tool", toolCallId: "t2", label: "read b.ts", result: { ok: false, content: "no such file" } }),
   ]);
   const linesOut = buildPeekLines(runningJob(), transcript, 1_000, theme, 80);
-  const body = linesOut.slice(1, -1);
+  const body = linesOut.slice(1, -1).join("\n");
 
-  assert.match(body.join("\n"), /reading now/);
-  assert.match(body.join("\n"), /\u25b8 read a\.ts/);
-  assert.match(body.join("\n"), /\u25aa contents of a\.ts/);
-  assert.match(body.find((l) => l.includes("no such file"))!, /<error>/); // failed tool result in error color
+  assert.match(body, /reading now/);
+  assert.match(body, /\u25b8 read a\.ts/);
+  assert.match(body, /\u25b8 read b\.ts/);
+  assert.match(body, /contents of a\.ts/); // expanded by default: the result text itself
+  assert.ok(body.indexOf("read a.ts") < body.indexOf("contents of a.ts")); // the result follows its call
+  assert.match(linesOut.find((l) => l.includes("no such file"))!, /<error>/); // failed result in error color
 });
 
 test("buildPeekLines: live currentText renders after the entries", () => {
@@ -158,21 +159,6 @@ test("buildPeekLines: live currentText renders after the entries", () => {
   assert.match(body, /settled paragraph/);
   assert.match(body, /streaming right now/);
   assert.ok(body.indexOf("settled paragraph") < body.indexOf("streaming right now"));
-});
-
-test("buildPeekLines: a word straddling the split limit renders whole after a real stream", () => {
-  const msg = (delta: string) =>
-    ({ type: "message_update", message: {}, assistantMessageEvent: { type: "text_delta", delta } }) as never;
-  let t = initialTranscriptState();
-  // The first delta ends mid-word exactly when the accumulator passes the
-  // limit: cutting at acc.length would leave `subag` ending one entry and
-  // `ent_job` starting the next.
-  t = applySessionEvent(t, msg("word ".repeat(SEGMENT_SPLIT_CHARS / 5) + "subag"));
-  t = applySessionEvent(t, msg("ent_job tail"));
-  assert.ok(t.entries.length > 0, "fixture must cross the split limit");
-  const body = buildPeekLines(runningJob(), t, 1_000, theme, 40).map(visible);
-  assert.ok(body.some((l) => l.includes("subagent_job")), "subagent_job must sit whole on one line");
-  assert.ok(!body.some((l) => /subag\s*\u2502?\s*$/.test(l)), "no line may end mid-word in `subag`");
 });
 
 test("buildPeekLines: an entry ending in a newline renders no trailing blank line", () => {
@@ -301,72 +287,97 @@ test("buildPeekLines: a model-less job gets no model line at all (no blank line 
 
 // --- buildPeekLines render prefs ---
 
-test("buildPeekLines: hideThinking renders no thinking at all \u2014 entries, ellipse tail, and live tail", () => {
+test("buildPeekLines: hidden thinking is one dim marker line with the block's first line, for entries and the live tail alike", () => {
   const transcript = state([
     entry({ kind: "text", content: "before" }),
-    entry({ kind: "thinking", content: lines(8, "thought") }),
-  ], { currentThinking: "live thought" });
+    entry({ kind: "thinking", content: "first thought line\nsecond thought line" }),
+  ], { currentThinking: "live first line\nlive second line" });
   const linesOut = buildPeekLines(runningJob(), transcript, 1_000, theme, 80, { hideThinking: true });
   const frame = linesOut.join("\n");
 
-  assert.doesNotMatch(frame, /thought/); // no thinking body, no live tail
+  assert.doesNotMatch(frame, /second thought line/); // the block itself is not rendered
+  assert.doesNotMatch(frame, /live second line/);
+  assert.match(frame, /<dim>\u2026 first thought line<\/dim>/); // the marker says thinking happened
+  assert.match(frame, /<dim>\u2026 live first line<\/dim>/);
   assert.match(frame, /before/); // the rest of the body is untouched
-  // The only ellipsis left would be the thinking tail marker; this small
-  // body does not even get an elision line.
-  assert.equal(linesOut.filter((l) => l.includes("\u2026") && !l.includes("earlier")).length, 0);
 });
 
-test("buildPeekLines: tool-end entries with durationMs append the per-tool duration segment", () => {
+test("buildPeekLines: a tool entry with durationMs appends the per-tool duration to its call line", () => {
   const transcript = state([
-    entry({ kind: "tool-end", toolCallId: "t1", ok: true, summary: "contents of a.ts", durationMs: 420 }),
-    entry({ kind: "tool-end", toolCallId: "t2", ok: false, summary: "no such file", durationMs: 1234 }),
+    entry({ kind: "tool", toolCallId: "t1", label: "read a.ts", result: { ok: true, content: "contents of a.ts", durationMs: 420 } }),
+    entry({ kind: "tool", toolCallId: "t2", label: "read b.ts", result: { ok: false, content: "no such file", durationMs: 1234 } }),
   ]);
-  const linesOut = buildPeekLines(runningJob(), transcript, 1_000, theme, 80);
-  const body = linesOut.slice(1, -1);
+  const body = buildPeekLines(runningJob(), transcript, 1_000, theme, 80).slice(1, -1).join("\n");
 
-  assert.match(body.join("\n"), /contents of a\.ts \u00b7 420ms/);
-  assert.match(body.join("\n"), /no such file \u00b7 1\.2s/); // formatToolDuration rolls over at a second
-  assert.match(body.find((l) => l.includes("no such file"))!, /<error>/); // the error theme keeps the segment
+  assert.match(body, /\u25b8 read a\.ts \u00b7 420ms/);
+  assert.match(body, /\u25b8 read b\.ts \u00b7 1\.2s/); // formatToolDuration rolls over at a second
+  assert.match(body, /no such file/); // the result text still renders below its call
 });
 
-test("buildPeekLines: tool-end entries without durationMs render with no duration segment", () => {
+test("buildPeekLines: a tool result without durationMs renders with no duration segment", () => {
   const transcript = state([
-    entry({ kind: "tool-start", toolCallId: "t1", label: "read a.ts" }),
-    entry({ kind: "tool-end", toolCallId: "t1", ok: true, summary: "contents of a.ts" }),
+    entry({ kind: "tool", toolCallId: "t1", label: "read a.ts", result: { ok: true, content: "contents of a.ts" } }),
   ]);
-  const linesOut = buildPeekLines(runningJob(), transcript, 1_000, theme, 80);
-  const body = linesOut.slice(1, -1).join("\n");
+  const body = buildPeekLines(runningJob(), transcript, 1_000, theme, 80).slice(1, -1).join("\n");
 
-  assert.match(body, /\u25aa contents of a\.ts/);
-  assert.doesNotMatch(body, /\dms/); // no duration segment anywhere
+  assert.match(body, /\u25b8 read a\.ts/);
+  assert.match(body, /contents of a\.ts/);
+  assert.doesNotMatch(body, /\d+ms|\d+\.\ds/); // no duration segment anywhere
 });
 
-test("buildPeekLines: toolsExpanded=false drops the whole tool-end line, duration segment included", () => {
+test("buildPeekLines: a tool call still running (no result yet) renders only its call line", () => {
+  const transcript = state([entry({ kind: "tool", toolCallId: "t1", label: "read a.ts" })]);
+  const body = buildPeekLines(runningJob(), transcript, 1_000, theme, 80).join("\n");
+
+  assert.match(body, /\u25b8 read a\.ts/);
+  assert.doesNotMatch(body, /\u25aa/); // no result marker: the call has no outcome yet
+});
+
+test("buildPeekLines: toolsExpanded=false collapses a result to one dim line carrying its line count", () => {
   const transcript = state([
-    entry({ kind: "tool-start", toolCallId: "t1", label: "read a.ts" }),
-    entry({ kind: "tool-end", toolCallId: "t1", ok: true, summary: "contents of a.ts", durationMs: 420 }),
+    entry({ kind: "tool", toolCallId: "t1", label: "read a.ts", result: { ok: true, content: "one\ntwo\nthree", durationMs: 420 } }),
   ]);
-  const linesOut = buildPeekLines(runningJob(), transcript, 1_000, theme, 80, { toolsExpanded: false });
-  const frame = linesOut.join("\n");
+  const frame = buildPeekLines(runningJob(), transcript, 1_000, theme, 80, { toolsExpanded: false }).join("\n");
 
-  assert.doesNotMatch(frame, /\u25aa/); // the whole result line is gone, duration included
-  assert.doesNotMatch(frame, /420ms/);
-  assert.match(frame, /\u25b8 read a\.ts/); // tool-start lines stay
+  assert.doesNotMatch(frame, /two/); // the result content itself is hidden
+  assert.match(frame, /<dim>\u25aa result \(3 lines\)<\/dim>/);
+  assert.match(frame, /\u25b8 read a\.ts \u00b7 420ms/); // the call line keeps its duration
 });
 
-test("buildPeekLines: toolsExpanded=false omits tool-end lines and keeps tool-start plus the settled result", () => {
+test("buildPeekLines: toolsExpanded=true expands the result under its call, indented and dim when it succeeded", () => {
   const transcript = state([
-    entry({ kind: "tool-start", toolCallId: "t1", label: "read a.ts" }),
-    entry({ kind: "tool-end", toolCallId: "t1", ok: true, summary: "contents of a.ts" }),
-    entry({ kind: "tool-end", toolCallId: "t2", ok: false, summary: "no such file" }),
+    entry({ kind: "tool", toolCallId: "t1", label: "read a.ts", result: { ok: true, content: "alpha\nbeta" } }),
+  ]);
+  const body = buildPeekLines(runningJob(), transcript, 1_000, theme, 80, { toolsExpanded: true }).slice(1, -1);
+
+  assert.match(body.find((l) => l.includes("alpha"))!, /^\u2502 <dim> {2}alpha<\/dim>/); // indented two cells, dim
+  assert.match(body.find((l) => l.includes("beta"))!, /<dim> {2}beta/);
+  assert.doesNotMatch(body.join("\n"), /result \(/); // no collapsed marker while expanded
+});
+
+test("buildPeekLines: an error result expands in the error color, never dim", () => {
+  const transcript = state([
+    entry({ kind: "tool", toolCallId: "t1", label: "read a.ts", result: { ok: false, content: "no such file" } }),
+  ]);
+  const body = buildPeekLines(runningJob(), transcript, 1_000, theme, 80).join("\n");
+
+  assert.match(body, /<error> {2}no such file<\/error>/);
+  assert.doesNotMatch(body, /<dim> {2}no such file/);
+});
+
+test("buildPeekLines: toolsExpanded=false keeps every call line and the settled outcome, hiding the results", () => {
+  const transcript = state([
+    entry({ kind: "tool", toolCallId: "t1", label: "read a.ts", result: { ok: true, content: "contents of a.ts" } }),
+    entry({ kind: "tool", toolCallId: "t2", label: "read b.ts", result: { ok: false, content: "no such file" } }),
   ]);
   const result = { agent: "scout", task: "t", durationMs: 1, status: "error" as const, error: "boom" };
   const job = runningJob({ state: { status: "failed", settledAt: 1_000, result } });
-  const linesOut = buildPeekLines(job, transcript, 9_000, theme, 80, { toolsExpanded: false });
-  const frame = linesOut.join("\n");
+  const frame = buildPeekLines(job, transcript, 9_000, theme, 80, { toolsExpanded: false }).join("\n");
 
-  assert.doesNotMatch(frame, /\u25aa/); // collapsed tools hide their results
-  assert.match(frame, /\u25b8 read a\.ts/); // tool-start lines stay
+  assert.doesNotMatch(frame, /contents of a\.ts|no such file/); // collapsed tools hide their results
+  assert.match(frame, /\u25b8 read a\.ts/); // the call lines stay
+  assert.match(frame, /\u25b8 read b\.ts/);
+  assert.equal(frame.match(/\u25aa result \(/g)?.length, 2); // each result is one counted line
   assert.match(frame, /FAILED/); // the settled outcome still shows below the body
 });
 
@@ -438,14 +449,16 @@ function fakeTui() {
 
 // The real KeybindingsManager resolves Esc to tui.select.cancel; the fake
 // matches only that action, so "esc" is indistinguishable from any other
-// data — exactly the seam handleInput relies on. The ctrl+o entry answers
-// app.tools.expand the same way (the real default binding for that action).
+// data — exactly the seam handleInput relies on. The ctrl+o and ctrl+t
+// entries answer app.tools.expand and app.thinking.toggle the same way
+// (their real default bindings).
 const keybindings: PeekKeybindings = {
   // The real matcher pairs the action with the incoming data; a fake keyed
   // only on the action would match EVERY key and close the window on w.
   matches: (data, action) =>
     (data === "esc" && action === "tui.select.cancel") ||
-    (data === "ctrl+o" && action === "app.tools.expand"),
+    (data === "ctrl+o" && action === "app.tools.expand") ||
+    (data === "ctrl+t" && action === "app.thinking.toggle"),
 };
 
 function mount(
@@ -516,6 +529,16 @@ function pressEvent(): TuiMouseEvent {
 // marker), so the scroll cap is 6.
 function scrollTranscript(): TranscriptState {
   return state([entry({ kind: "text", content: lines(30) })]);
+}
+
+// The thinking toggle's observable is whether the whole thinking block
+// survives the render (the hidden form is a one-line marker with the block's
+// first line); the text entry proves the rest of the body is untouched.
+function thinkingTranscript(): TranscriptState {
+  return state([
+    entry({ kind: "thinking", content: "secret thought\nsecond thought" }),
+    entry({ kind: "text", content: "visible body" }),
+  ]);
 }
 
 test("PeekOverlayComponent: Esc (via keybindings) closes — done(undefined) and the pulse stops", () => {
@@ -596,6 +619,63 @@ test("PeekOverlayComponent: Ctrl+O without onToggleTools wired is a no-op (done,
   assert.deepEqual(onScrolls, []);
 });
 
+test("PeekOverlayComponent: Ctrl+T (via app.thinking.toggle) flips thinking visibility per press and leaves the window alone", () => {
+  const jobRef = { current: runningJob() as JobSnapshot | undefined };
+  const onScrolls: number[] = [];
+  const { component, scheduler, doneResults } = mount(jobRef, {
+    getTranscript: thinkingTranscript,
+    onScroll: (o) => onScrolls.push(o),
+  });
+  assert.match(component.render(80).join("\n"), /second thought/); // no pref: the whole block shows
+
+  component.handleInput("ctrl+t"); // hidden
+  assert.doesNotMatch(component.render(80).join("\n"), /second thought/);
+
+  component.handleInput("ctrl+t"); // visible again
+  assert.match(component.render(80).join("\n"), /second thought/);
+
+  component.handleInput("ctrl+t"); // and hidden on the third press
+  assert.doesNotMatch(component.render(80).join("\n"), /second thought/);
+  assert.match(component.render(80).join("\n"), /visible body/); // the body stays
+
+  // The flip leaves the window alone: no close, the pulse keeps running, and
+  // the scroll offset never moved.
+  assert.equal(doneResults.length, 0);
+  assert.equal(scheduler.pendingCount(), 1);
+  assert.deepEqual(onScrolls, []);
+});
+
+test("PeekOverlayComponent: thinking visibility seeds from the global pref at mount and is not remembered between opens", () => {
+  const jobRef = { current: runningJob() as JobSnapshot | undefined };
+  const prefs: PeekRenderPrefs = { hideThinking: true };
+  const deps = { getTranscript: thinkingTranscript, getPrefs: () => prefs };
+
+  const first = mount(jobRef, deps);
+  assert.doesNotMatch(first.component.render(80).join("\n"), /second thought/); // seeded hidden
+  first.component.handleInput("ctrl+t"); // the window's own flip: shown
+  assert.match(first.component.render(80).join("\n"), /second thought/);
+
+  // A new window is a new open: it seeds from the global pref again instead of
+  // inheriting the toggle of the window that closed.
+  const second = mount(jobRef, deps);
+  assert.doesNotMatch(second.component.render(80).join("\n"), /second thought/);
+});
+
+test("PeekOverlayComponent: after a local toggle, a later getPrefs change does not move the open window's state", () => {
+  const jobRef = { current: runningJob() as JobSnapshot | undefined };
+  let prefs: PeekRenderPrefs | undefined = { hideThinking: false };
+  const { component } = mount(jobRef, { getTranscript: thinkingTranscript, getPrefs: () => prefs });
+
+  assert.match(component.render(80).join("\n"), /second thought/); // seeded visible
+  component.handleInput("ctrl+t"); // the window's own state: hidden
+  assert.doesNotMatch(component.render(80).join("\n"), /second thought/);
+
+  prefs = { hideThinking: false }; // the global pref still says "show thinking"
+  assert.doesNotMatch(component.render(80).join("\n"), /second thought/); // the local state stands
+  prefs = undefined;
+  assert.doesNotMatch(component.render(80).join("\n"), /second thought/);
+});
+
 test("PeekOverlayComponent: a pulse tick re-renders while the job is active and reschedules itself", () => {
   const jobRef = { current: runningJob() as JobSnapshot | undefined };
   const { component, scheduler, renders } = mount(jobRef);
@@ -666,19 +746,21 @@ test("PeekOverlayComponent: dispose stops the timer without calling done; a seco
 
 // --- PeekOverlayComponent render prefs ---
 
-test("PeekOverlayComponent: render reads getPrefs live on every render \u2014 changes take effect immediately", () => {
+test("PeekOverlayComponent: thinking visibility is seeded from getPrefs at mount \u2014 a later pref change leaves the open window alone", () => {
   const jobRef = { current: runningJob() as JobSnapshot | undefined };
   let prefs: PeekRenderPrefs | undefined = { hideThinking: true };
   const { component } = mount(jobRef, {
     getTranscript: () =>
-      state([entry({ kind: "text", content: "visible" }), entry({ kind: "thinking", content: "hidden once" })]),
+      state([entry({ kind: "text", content: "visible" }), entry({ kind: "thinking", content: "hidden once\nhidden twice" })]),
     getPrefs: () => prefs,
   });
 
-  assert.doesNotMatch(component.render(80).join("\n"), /hidden once/);
+  assert.doesNotMatch(component.render(80).join("\n"), /hidden twice/); // seeded hidden
 
-  prefs = undefined; // same instance, new prefs: thinking shows again
-  assert.match(component.render(80).join("\n"), /hidden once/);
+  // The pref now says "show thinking", but the window already holds its own
+  // state: the seed is read once at mount, the flip is the window's own.
+  prefs = undefined;
+  assert.doesNotMatch(component.render(80).join("\n"), /hidden twice/);
 });
 
 // --- PeekOverlayComponent scroll ---
@@ -957,18 +1039,16 @@ test("createPeekManager: onToggleTools flips the ui's tool expansion through the
 
 // --- thinking tail across segments ---
 
-test("buildPeekLines: thinking tail spans segments from the newest — older ones render nothing, the marker lands on the oldest kept line", () => {
+test("buildPeekLines: several thinking entries each render their whole block, in their own position", () => {
   const transcript = state([
     entry({ kind: "thinking", content: lines(3, "alpha") }),
     entry({ kind: "thinking", content: lines(2, "beta") }),
-    entry({ kind: "thinking", content: lines(6, "gamma") }),
   ]);
   const frame = buildPeekLines(runningJob(), transcript, 1_000, theme, 80).join("\n");
 
-  assert.doesNotMatch(frame, /alpha|beta/);
-  assert.doesNotMatch(frame, /gamma 1\b/);
-  assert.match(frame, /<dim>\u2026 gamma 2<\/dim>/);
-  assert.match(frame, /<dim>gamma 6<\/dim>/);
+  assert.match(frame, /<dim>alpha 1<\/dim>/);
+  assert.match(frame, /<dim>beta 2<\/dim>/);
+  assert.ok(frame.indexOf("alpha 1") < frame.indexOf("beta 2")); // render order is block order
 });
 
 // --- wrap cache + frame cache ---
@@ -978,8 +1058,12 @@ function mixedTranscript(n: number, firstDropped = 0): TranscriptState {
   for (let i = 0; i < n; i += 1) {
     entries.push(entry({ kind: "text", content: `text ${i} ${"word ".repeat(30)}` }));
     entries.push(entry({ kind: "thinking", content: lines(3, `think${i}`) }));
-    entries.push(entry({ kind: "tool-start", toolCallId: `t${i}`, label: `read f${i}` }));
-    entries.push(entry({ kind: "tool-end", toolCallId: `t${i}`, ok: true, summary: `result ${i}`, durationMs: 5 }));
+    entries.push(entry({
+      kind: "tool",
+      toolCallId: `t${i}`,
+      label: `read f${i}`,
+      result: { ok: true, content: `result ${i} ${"word ".repeat(10)}`, durationMs: 5 },
+    }));
   }
   return state(entries.slice(firstDropped), { currentText: "live tail", currentThinking: "live thought", dropped: firstDropped });
 }
@@ -993,7 +1077,12 @@ function countingTheme() {
 function mountStable(
   jobRef: { current: JobSnapshot | undefined },
   tr: { current: TranscriptState | undefined },
-  opts: { clock?: { t: number }; prefs?: { current: PeekRenderPrefs | undefined }; theme?: PeekTheme } = {},
+  opts: {
+    clock?: { t: number };
+    prefs?: { current: PeekRenderPrefs | undefined };
+    theme?: PeekTheme;
+    history?: SessionHistory;
+  } = {},
 ) {
   const scheduler = fakeScheduler();
   const { tui, renders } = fakeTui();
@@ -1005,6 +1094,7 @@ function mountStable(
     schedule: scheduler.schedule,
     cancel: scheduler.cancel,
     getPrefs: () => opts.prefs?.current,
+    history: opts.history,
   });
   let handle = 1;
   return { component, renders, clock, scheduler, tick: () => scheduler.fire(handle++), pending: () => scheduler.pendingCount() };
@@ -1037,7 +1127,9 @@ test("PeekOverlayComponent render: head eviction keeps frames equal to uncached 
   tr.current = trimmed;
   assert.deepEqual(component.render(80), buildPeekLines(job, trimmed, 1_000, theme, 80, undefined, { offset: 0 }));
 
-  const live = trimmed.entries.filter((e) => e.kind === "text" || e.kind === "thinking").length;
+  // One wrap per live entry, whatever its kind: a tool result is cached too
+  // (at its indented width), so the bound is the transcript's own size.
+  const live = trimmed.entries.length;
   assert.ok(cacheSize() <= live, `cache ${cacheSize()} > live entries ${live}`);
   assert.ok(cacheSize() < before);
 });
@@ -1056,14 +1148,13 @@ test("PeekOverlayComponent render: toolsExpanded false -> true matches uncached 
   assert.notDeepEqual(collapsed, expanded);
 });
 
-test("PeekOverlayComponent render: prefs that differ give different output (hideThinking)", () => {
-  const tr = { current: state([entry({ kind: "thinking", content: "secret thought" })]) as TranscriptState | undefined };
-  const prefs = { current: undefined as PeekRenderPrefs | undefined };
-  const { component } = mountStable({ current: runningJob() }, tr, { prefs });
+test("PeekOverlayComponent render: a mount seeded with hideThinking renders no thinking", () => {
+  const tr = { current: state([entry({ kind: "thinking", content: "secret thought\nsecond thought" })]) as TranscriptState | undefined };
+  const shown = mountStable({ current: runningJob() }, tr);
+  const hidden = mountStable({ current: runningJob() }, tr, { prefs: { current: { hideThinking: true } } });
 
-  assert.match(component.render(80).join("\n"), /secret thought/);
-  prefs.current = { hideThinking: true };
-  assert.doesNotMatch(component.render(80).join("\n"), /secret thought/);
+  assert.match(shown.component.render(80).join("\n"), /second thought/);
+  assert.doesNotMatch(hidden.component.render(80).join("\n"), /second thought/);
 });
 
 test("PeekOverlayComponent render: a scrolled short body rendered twice does not duplicate the elision or result line", () => {
@@ -1145,6 +1236,20 @@ test("PeekOverlayComponent tick: crossing a second boundary requests one render,
   assert.equal(renders.length, 1);
 });
 
+test("PeekOverlayComponent render: a thinking flip drops the cached frame \u2014 the next render recomputes instead of replaying it", () => {
+  const { theme: counting, calls } = countingTheme();
+  const tr = { current: thinkingTranscript() as TranscriptState | undefined };
+  const { component } = mountStable({ current: runningJob() }, tr, { theme: counting });
+
+  component.render(80);
+  const afterFirst = calls.n;
+  component.handleInput("ctrl+t");
+  const afterFlip = component.render(80);
+
+  assert.ok(calls.n > afterFirst, "the cached frame must not survive the flip");
+  assert.doesNotMatch(afterFlip.join("\n"), /second thought/);
+});
+
 test("PeekOverlayComponent tick: a new usage reference requests one render", () => {
   const tr = { current: mixedTranscript(2) as TranscriptState | undefined };
   const jobRef = { current: runningJob() as JobSnapshot | undefined };
@@ -1156,4 +1261,290 @@ test("PeekOverlayComponent tick: a new usage reference requests one render", () 
   tick();
 
   assert.equal(renders.length, 1);
+});
+
+// --- PeekOverlayComponent history (scroll-back into the child session) ---
+
+// A pager whose pages the test resolves by hand: the in-flight window is what
+// the window's own de-duplication must observe, so page() never settles on its
+// own.
+function fakeHistory() {
+  const calls: Array<{ skipFromEnd: number; count: number }> = [];
+  const pending: Array<(page: HistoryPage | undefined) => void> = [];
+  const history: SessionHistory = {
+    page: (skipFromEnd, count) => {
+      calls.push({ skipFromEnd, count });
+      return new Promise<HistoryPage | undefined>((resolve) => pending.push(resolve));
+    },
+  };
+  return {
+    history,
+    calls,
+    resolvePage(index: number, page: HistoryPage | undefined) {
+      pending[index]?.(page);
+    },
+  };
+}
+
+// Lets the microtask chain of a resolved page run.
+function flushPage(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+// The transcript shape the ring produces: entries[0].seq is the count of the
+// entries already dropped (seq = dropped + index), which is the watermark the
+// history entry numbers count down from.
+function ringState(texts: readonly string[], dropped: number): TranscriptState {
+  return state(
+    texts.map((content, i) => ({ kind: "text", content, seq: dropped + i }) as TranscriptEntry),
+    { dropped },
+  );
+}
+
+// Six 5-line entries over a ring that already dropped ten: the body is 30
+// lines, so the scroll cap is 6 — the top of the transcript is where the
+// window has to ask for a page.
+function ringTranscript(): TranscriptState {
+  return ringState(Array.from({ length: 6 }, (_, i) => lines(5, `memory ${i + 1}`)), 10);
+}
+
+// A page of two 5-line entries, oldest first: ten lines a prepend adds.
+function olderPage(reachedStart = false): HistoryPage {
+  return {
+    entries: [
+      { kind: "text", content: lines(5, "older a") },
+      { kind: "text", content: lines(5, "older b") },
+    ],
+    reachedStart,
+  };
+}
+
+// Up, Up, ... to the top of the body (cap 6 for ringTranscript).
+function reachTop(component: PeekOverlayComponent, presses = 6): void {
+  for (let i = 0; i < presses; i += 1) component.handleInput("up");
+}
+
+// T45
+test("PeekOverlayComponent history: reaching the top asks the pager for the older page and never duplicates the load in flight", async () => {
+  const jobRef = { current: runningJob() as JobSnapshot | undefined };
+  const fake = fakeHistory();
+  const { component } = mount(jobRef, { getTranscript: ringTranscript, history: fake.history }, scrollKeybindings);
+  component.render(80); // cap = 30 - 24 = 6
+
+  // Five presses stay inside what memory holds: nothing older to fetch yet.
+  reachTop(component, 5);
+  assert.equal(fake.calls.length, 0);
+
+  // The sixth reaches the top: the page older than the six in-memory entries.
+  component.handleInput("up");
+  assert.equal(fake.calls.length, 1);
+  assert.equal(fake.calls[0].skipFromEnd, 6); // the entries memory already covers
+  assert.ok(fake.calls[0].count >= 24, `page of ${fake.calls[0].count} entries is smaller than the window`);
+
+  // Still in flight: further presses at the top wait for the page instead of
+  // stacking a second request.
+  reachTop(component, 3);
+  assert.equal(fake.calls.length, 1);
+
+  // Once it lands, the pager's own cursor continues towards the past.
+  fake.resolvePage(0, olderPage());
+  await flushPage();
+  component.handleInput("up");
+  assert.deepEqual(fake.calls.map((call) => call.skipFromEnd), [6, 0]);
+});
+
+// T46
+test("PeekOverlayComponent history: a resolved page is prepended above the window and the offset grows by the lines it added", async () => {
+  const jobRef = { current: runningJob() as JobSnapshot | undefined };
+  const fake = fakeHistory();
+  const transcript = ringTranscript();
+  const { component } = mount(jobRef, { getTranscript: () => transcript, history: fake.history }, scrollKeybindings);
+  const scrollOffset = () => (component as unknown as { scrollOffset: number }).scrollOffset;
+
+  component.render(80); // cap = 30 - 24 = 6
+  reachTop(component); // six presses: offset 6 = cap, the page is asked for
+  assert.equal(fake.calls.length, 1);
+  const atTop = component.render(80);
+  assert.equal(scrollOffset(), 6);
+  assert.match(atTop.join("\n"), /\(\+10 earlier\)/); // ten ring entries are not in memory
+
+  fake.resolvePage(0, olderPage());
+  await flushPage();
+
+  const after = component.render(80);
+  // The ten prepended lines sit above the window, so the offset grows by them:
+  // the reader keeps the view they had instead of it jumping.
+  assert.equal(scrollOffset(), 16);
+  assert.equal(after.length, atTop.length); // the window still holds the same number of lines
+  // History renders first, oldest entry first, and memory follows it in order.
+  assert.match(after.join("\n"), /older a 1/);
+  assert.match(after.join("\n"), /older b 1/);
+  assert.match(after.join("\n"), /memory 1 1/);
+  assert.ok(after.join("\n").indexOf("older a 1") < after.join("\n").indexOf("memory 1 1"));
+  // Two of the ten dropped entries are now loaded, so the marker counts eight.
+  assert.match(after.join("\n"), /\(\+8 earlier\)/);
+});
+
+// T47
+test("PeekOverlayComponent history: a page that reaches the start of the file drops the elision line", async () => {
+  const jobRef = { current: runningJob() as JobSnapshot | undefined };
+  const fake = fakeHistory();
+  const transcript = ringTranscript();
+  const { component } = mount(jobRef, { getTranscript: () => transcript, history: fake.history }, scrollKeybindings);
+
+  component.render(80);
+  reachTop(component);
+  assert.equal(fake.calls.length, 1);
+  assert.match(component.render(80).join("\n"), /\(\+10 earlier\)/); // the ring's own count
+
+  // The page reports the start of the file: nothing older exists, so the
+  // marker must not claim that something does.
+  fake.resolvePage(0, olderPage(true));
+  await flushPage();
+
+  const after = component.render(80).join("\n");
+  assert.doesNotMatch(after, /earlier/);
+  assert.match(after, /older a 1/); // the page itself still renders
+});
+
+// T48
+test("PeekOverlayComponent history: without a pager the window is exactly the memory-only frame", () => {
+  const job = runningJob();
+  const transcript = ringTranscript();
+  const { component, renders } = mount({ current: job }, { getTranscript: () => transcript }, scrollKeybindings);
+
+  component.render(80); // cap = 6
+  // Reaching the top and pressing past it changes nothing: there is no file to
+  // page, so the window keeps scrolling the transcript alone.
+  reachTop(component, 8);
+  const frame = component.render(80);
+
+  assert.deepEqual(frame, buildPeekLines(job, transcript, 1_000, theme, 80, undefined, { offset: 6 }));
+  assert.match(frame.join("\n"), /\(\+10 earlier\)/); // the ring's own count stands
+  assert.equal(renders.length, 0); // and no render was ever requested on its own
+  assert.deepEqual(component.render(80), frame);
+});
+
+// T49
+test("PeekOverlayComponent history: loaded entries are numbered down from the watermark and never collide with the in-memory seqs", async () => {
+  const jobRef = { current: runningJob() as JobSnapshot | undefined };
+  const fake = fakeHistory();
+  // Two in-memory entries over a ring that already dropped a hundred: their
+  // seqs are 100 and 101, so the watermark every loaded entry counts down from
+  // is 100.
+  const transcript = ringState(["memory one", "memory two"], 100);
+  const { component } = mount(jobRef, { getTranscript: () => transcript, history: fake.history }, scrollKeybindings);
+  const cache = () => (component as unknown as { wrapCache: EntryWrapCache }).wrapCache;
+  const cached = () => cache().size();
+
+  component.render(80); // two body lines: the top is offset 0
+  component.handleInput("up");
+  assert.equal(fake.calls.length, 1);
+  fake.resolvePage(0, {
+    entries: [
+      { kind: "text", content: "older a" },
+      { kind: "text", content: "older b" },
+      { kind: "text", content: "older c" },
+    ],
+    reachedStart: false,
+  });
+  await flushPage();
+
+  const frame = component.render(80);
+  assert.match(frame.join("\n"), /older c/);
+  // One wrap per rendered entry: the three loaded ones hold their own seqs, so
+  // nothing of the in-memory wraps was overwritten.
+  assert.equal(cached(), 5);
+  // A recompute (another width) hands the same frame back: the numbering is
+  // stable across renders, so the cache stays valid.
+  component.render(60);
+  assert.deepEqual(component.render(80), frame);
+  assert.equal(cached(), 5);
+
+  // The numbering is readable through the cache's own key space: everything
+  // loaded sits BELOW the watermark, ...
+  cache().prune(100);
+  assert.equal(cached(), 2);
+  // ... and exactly three below it, one per loaded entry: the oldest is the
+  // watermark minus three, so pruning at it drops nothing.
+  component.render(60); // refills the three loaded wraps
+  assert.equal(cached(), 5);
+  cache().prune(98);
+  assert.equal(cached(), 4);
+  cache().prune(97);
+  assert.equal(cached(), 4);
+});
+
+// T50
+test("PeekOverlayComponent history: a page that adds no lines still drops the cached frame", async () => {
+  const fake = fakeHistory();
+  const transcript = ringTranscript();
+  const tr = { current: transcript as TranscriptState | undefined };
+  const { theme: counting, calls } = countingTheme();
+  const { component } = mountStable({ current: runningJob() }, tr, { theme: counting, history: fake.history });
+
+  component.render(80); // cap = 6
+  component.handleMouse(wheelEvent(-6)); // to the top: the page is asked for
+  assert.equal(fake.calls.length, 1);
+  const atTop = component.render(80);
+  const themedAtTop = calls.n;
+  assert.match(atTop.join("\n"), /\(\+10 earlier\)/);
+  component.render(80);
+  assert.equal(calls.n, themedAtTop); // cached: the frame above is the one drawn
+
+  // A page with no entries that reaches the start of the file: it adds no
+  // lines, but the marker the cached frame drew is no longer true.
+  fake.resolvePage(0, { entries: [], reachedStart: true });
+  await flushPage();
+
+  const after = component.render(80);
+  assert.ok(calls.n > themedAtTop, "the cached frame must not survive the page");
+  assert.doesNotMatch(after.join("\n"), /earlier/);
+});
+
+// T51
+test("PeekOverlayComponent history: a page that lands after dispose is discarded", async () => {
+  const jobRef = { current: runningJob() as JobSnapshot | undefined };
+  const fake = fakeHistory();
+  const transcript = ringTranscript();
+  const { component, renders, scheduler } = mount(
+    jobRef,
+    { getTranscript: () => transcript, history: fake.history },
+    scrollKeybindings,
+  );
+
+  component.render(80);
+  reachTop(component);
+  assert.equal(fake.calls.length, 1);
+  component.dispose();
+  assert.equal(scheduler.pendingCount(), 0); // the pulse is already gone
+
+  // The page arrives after the window closed: no render, no throw.
+  fake.resolvePage(0, olderPage());
+  await flushPage();
+
+  assert.equal(renders.length, 0);
+  // And nothing of it is kept: the closed window still shows memory alone.
+  const frame = component.render(80).join("\n");
+  assert.doesNotMatch(frame, /older a/);
+  assert.match(frame, /\(\+10 earlier\)/);
+});
+
+// T53
+test("buildPeekLines: the footer always offers the thinking toggle beside the scroll hint", () => {
+  const long = buildPeekLines(runningJob(), state([entry({ kind: "text", content: lines(30) })]), 1_000, theme, 80);
+  const longFooter = long.at(-2)!;
+  assert.match(longFooter, /Esc\/q close/);
+  assert.match(longFooter, /\u2191\/\u2193 scroll/); // the hint the footer already had
+  assert.match(longFooter, /Ctrl\+T/); // and the window's own thinking toggle
+  for (const line of long) assert.ok(visible(line).length <= 80);
+
+  // A body that fits the window still advertises the toggle, without the
+  // scroll hint it has nothing to offer.
+  const short = buildPeekLines(runningJob(), state([entry({ kind: "text", content: "one line" })]), 1_000, theme, 80);
+  assert.match(short.at(-2)!, /Ctrl\+T/);
+  assert.doesNotMatch(short.at(-2)!, /scroll/);
+
+  // The longer footer still fits the frame it is drawn in.
+  for (const line of short) assert.ok(visible(line).length <= 80, `too wide: ${visible(line)}`);
 });

@@ -1103,6 +1103,15 @@ test("outOfRangeRelaunchFields: only maxTurns/timeoutMs outside their allowed ra
   assert.deepEqual(outOfRangeRelaunchFields({ maxTurns: 200, timeoutMs: 999999999 }), ["maxTurns", "timeoutMs"]);
 });
 
+test("outOfRangeRelaunchFields: 86400000 is in range and 86400001 is out of range", () => {
+  assert.deepEqual(outOfRangeRelaunchFields({ timeoutMs: 86_400_000 }), []);
+  assert.deepEqual(outOfRangeRelaunchFields({ timeoutMs: 86_400_001 }), ["timeoutMs"]);
+});
+
+test("outOfRangeRelaunchFields: an 8-hour timeout (28800000 ms) is kept across a relaunch", () => {
+  assert.deepEqual(outOfRangeRelaunchFields({ timeoutMs: 28_800_000 }), []);
+});
+
 test("relaunch precondition texts name their run", () => {
   const dirless = relaunchCandidate({ runId: "call-d", status: "errored", sessionFile: undefined });
   assert.match(notContinuableText(dirless), /call-d/);

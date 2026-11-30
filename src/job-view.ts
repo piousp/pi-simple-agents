@@ -350,7 +350,7 @@ export function isConsumedOrphan(
 
 // Which recorded relaunch parameters are structurally well-typed but OUT OF
 // RANGE — maxTurns outside the 1..100 integer window, timeoutMs non-positive,
-// non-finite, or above the 2h ceiling. The relaunch-time validateSubagentParams
+// non-finite, or above the 24h ceiling. The relaunch-time validateSubagentParams
 // pass judges types and forms only, so without this a recorded out-of-range
 // value would silently degrade at run time (resolveMaxTurns/resolveTimeoutMs
 // warn and fall back/clamp); the wiring drops these keys instead — the

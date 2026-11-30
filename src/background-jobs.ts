@@ -41,6 +41,13 @@ export interface JobSnapshot {
   readonly task: JobTask;
   readonly progress: TaskProgress;
   readonly state: JobState;
+  /** The file the run's child session is expected to persist at, as derived
+      at launch (see expectedChildSessionFile, src/subagent-session.ts). Absent
+      when the caller's own session is memory-only: that means scroll-back
+      from the in-memory transcript alone, never an error. Copied only when
+      the launch supplied one, so a job without a file keeps the snapshot's
+      pre-existing shape. */
+  readonly sessionFile?: string;
 }
 
 export type SettledJob = JobSnapshot & { readonly state: Extract<JobState, { settledAt: number }> };
@@ -94,7 +101,7 @@ export type InjectResult =
   | { readonly kind: "injected"; readonly job: JobSnapshot; readonly disposition: "queued" | "handled" };
 
 export interface JobRegistry {
-  start(input: { runId: string; task: JobTask; run: JobRun }): JobSnapshot;
+  start(input: { runId: string; task: JobTask; run: JobRun; sessionFile?: string }): JobSnapshot;
   /** Snapshot of the job with the given id, or undefined when unknown (also for ids pruned by maxRecent). */
   get(id: string): JobSnapshot | undefined;
   /** Transcript snapshot of the job with the given id, or undefined when unknown (also for ids pruned by maxRecent) — same semantics as `get`. */
@@ -135,6 +142,8 @@ interface JobRecord {
   state: JobState;
   controller: AbortController;
   transcript: TranscriptSink;
+  // The expected child session file of this job's run (JobSnapshot.sessionFile).
+  sessionFile?: string;
   // Live session handle, non-null exactly between the run's onSessionReady
   // (right before the prompt) and its onSessionGone (top of the teardown)
   // callbacks; steer/followUp inject through it (see inject below).
@@ -142,7 +151,7 @@ interface JobRecord {
 }
 
 function toSnapshot(record: JobRecord): JobSnapshot {
-  return {
+  const snapshot: JobSnapshot = {
     id: record.id,
     runId: record.runId,
     startedAt: record.startedAt,
@@ -150,6 +159,10 @@ function toSnapshot(record: JobRecord): JobSnapshot {
     progress: record.progress,
     state: record.state,
   };
+  // Key present only when the launch knew a file: a memory-only job's snapshot
+  // keeps exactly its previous shape (no `sessionFile: undefined`).
+  if (record.sessionFile === undefined) return snapshot;
+  return { ...snapshot, sessionFile: record.sessionFile };
 }
 
 function warn(message: string): void {
@@ -232,7 +245,7 @@ export function createJobRegistry(deps: JobRegistryDeps): JobRegistry {
     releaseIdleWaitersIfDone();
   }
 
-  function start(input: { runId: string; task: JobTask; run: JobRun }): JobSnapshot {
+  function start(input: { runId: string; task: JobTask; run: JobRun; sessionFile?: string }): JobSnapshot {
     const id = `S${nextId}`;
     nextId += 1;
     const controller = new AbortController();
@@ -248,6 +261,7 @@ export function createJobRegistry(deps: JobRegistryDeps): JobRegistry {
       state: { status: "running" },
       controller,
       transcript: createTranscriptSink(),
+      sessionFile: input.sessionFile,
       live: null,
     };
     jobs.set(id, record);

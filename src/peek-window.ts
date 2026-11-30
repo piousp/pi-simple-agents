@@ -10,7 +10,8 @@ import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { isActive, isSettled, type JobSnapshot, type JobState } from "./background-jobs.ts";
 import { buildFinishedTaskLine, formatElapsed, formatToolDuration } from "./job-view.ts";
 import { firstLine } from "./text-utils.ts";
-import type { TranscriptState } from "./transcript.ts";
+import type { HistoryPage, SessionHistory } from "./session-history.ts";
+import type { TranscriptEntry, TranscriptState } from "./transcript.ts";
 import { formatRunUsage } from "./usage.ts";
 import { toErrorMessage, WARN_PREFIX } from "./warn.ts";
 
@@ -20,10 +21,14 @@ import { toErrorMessage, WARN_PREFIX } from "./warn.ts";
  * the manager controller, all themed through structural subsets (no concrete
  * pi-tui theme classes in the exported types). */
 
-/** Thinking is shown only as its last few display lines. */
-const THINKING_TAIL_LINES = 5;
+/** Columns an expanded tool result is indented under its call line. */
+const RESULT_INDENT = 2;
+const RESULT_INDENT_TEXT = " ".repeat(RESULT_INDENT);
 /** The body (everything between header and footer) is tail-sliced to this. */
 const BODY_LINES = 24;
+/** Entries asked of the session-history pager per page: a screenful at least,
+ * so one page always fills the window that asked for it. */
+const HISTORY_PAGE_ENTRIES = 25;
 /** Live-window pulse: re-render cadence while the target job is active. */
 const PULSE_MS = 250;
 
@@ -35,10 +40,12 @@ export interface PeekKeybindings {
   matches(data: string, action: string): boolean;
 }
 
-/** Live render preferences the peek window follows: thinking visibility and
+/** Render preferences the peek window follows: thinking visibility and
  * tool-result expansion. Both optional; absent/false keeps the default
- * behaviour (thinking shown as its ellipsis tail, tool results shown). Read
- * fresh on every render — never cached. */
+ * behaviour (thinking rendered whole, tool results expanded).
+ * Tool-result expansion is read fresh on every render; thinking visibility
+ * only seeds the window at mount, because the window owns a Ctrl+T toggle of
+ * its own (see PeekOverlayComponent.thinkingHidden). */
 export interface PeekRenderPrefs {
   hideThinking?: boolean;
   toolsExpanded?: boolean;
@@ -76,10 +83,12 @@ function buildHeader(job: JobSnapshot, now: number, theme: PeekTheme): string {
 
 // Footer: one short dim line. The scroll hint joins only once the body outgrows
 // the window (the frame's width guard truncates the line if it ever got too
-// long). One mode only, so there is no window-size hint to advertise.
+// long). The thinking toggle is always advertised: Ctrl+T works whatever the
+// body holds. One mode only, so there is no window-size hint either.
 function buildFooter(theme: PeekTheme, scrollable = false): string {
   const base = " Esc/q close";
-  return theme.fg("dim", scrollable ? `${base} \u00b7 \u2191/\u2193 scroll` : base);
+  const scroll = scrollable ? " \u00b7 \u2191/\u2193 scroll" : "";
+  return theme.fg("dim", `${base}${scroll} \u00b7 Ctrl+T thinking`);
 }
 
 // Wraps one display line to the viewport width. Returns [] for empty content
@@ -95,6 +104,54 @@ function wrapLines(text: string, width: number): string[] {
 
 const UNCACHED_WRAP: Pick<EntryWrapCache, "lines"> = { lines: (_seq, content, width) => wrapLines(content, width) };
 
+// A tool entry renders as its call line plus, once it has an outcome, its
+// result: only the entry's own fields are read here.
+type ToolEntry = Extract<TranscriptEntry, { kind: "tool" }>;
+
+// One thinking block, in the two forms the window knows: hidden is a single
+// dim marker line with the block's first line (enough to know it reasoned),
+// shown is the whole block, dim, with no line cap — the body's own tail slice
+// is what bounds the frame. `seq` is present for transcript entries (their
+// wrap is cacheable) and absent for the live run.
+function thinkingLines(
+  content: string,
+  seq: number | undefined,
+  width: number,
+  theme: PeekTheme,
+  hidden: boolean,
+  wrap: Pick<EntryWrapCache, "lines">,
+): string[] {
+  if (hidden) return [theme.fg("dim", `\u2026 ${firstLine(content)}`)];
+  const lines = seq === undefined ? wrapLines(content, width) : wrap.lines(seq, content, width);
+  return lines.map((line) => theme.fg("dim", line));
+}
+
+// One tool entry: the call line — with its duration once the result carries
+// one — followed by the result itself, whole and indented when tool output is
+// expanded, or a single dim line counting the hidden lines when it is not.
+// The result is dim on success and in the error color on failure, so a failed
+// call stands out in a long body.
+function toolLines(
+  entry: ToolEntry,
+  width: number,
+  theme: PeekTheme,
+  collapsed: boolean,
+  wrap: Pick<EntryWrapCache, "lines">,
+): string[] {
+  const result = entry.result;
+  const duration = result?.durationMs === undefined ? "" : ` \u00b7 ${formatToolDuration(result.durationMs)}`;
+  const lines = [`\u25b8 ${entry.label}${duration}`];
+  if (!result) return lines; // still running: no outcome to show
+  const contentLines = wrap.lines(entry.seq, result.content, Math.max(1, width - RESULT_INDENT));
+  if (collapsed) {
+    lines.push(theme.fg("dim", `\u25aa result (${contentLines.length} lines)`));
+    return lines;
+  }
+  const color = result.ok ? "dim" : "error";
+  for (const line of contentLines) lines.push(theme.fg(color, `${RESULT_INDENT_TEXT}${line}`));
+  return lines;
+}
+
 export interface EntryWrapCache {
   lines(seq: number, content: string, width: number): readonly string[];
   prune(firstSeq: number): void;
@@ -102,23 +159,20 @@ export interface EntryWrapCache {
   size(): number;
 }
 
-// Wrap results of immutable transcript entries, keyed by seq for one width at
-// a time (a width change drops everything). Returned arrays are shared:
-// callers must not mutate them. Only text/thinking entries go through it;
-// theme and prefs invalidate the wrap cache only through invalidate().
+// Wrap results of immutable transcript entries, keyed by seq. Each entry is
+// wrapped at the one width it renders at — the body width for text and
+// thinking blocks, its indented width for an expanded tool result — so a seq
+// holds a single wrap and a width change re-wraps it on the next render.
+// Returned arrays are shared: callers must not mutate them. Theme and prefs
+// invalidate the wrap cache only through invalidate().
 export function createEntryWrapCache(): EntryWrapCache {
-  let cachedWidth = -1;
-  const byseq = new Map<number, { content: string; lines: readonly string[] }>();
+  const byseq = new Map<number, { content: string; width: number; lines: readonly string[] }>();
   return {
     lines(seq, content, width) {
-      if (width !== cachedWidth) {
-        byseq.clear();
-        cachedWidth = width;
-      }
       const hit = byseq.get(seq);
-      if (hit && hit.content === content) return hit.lines;
+      if (hit && hit.content === content && hit.width === width) return hit.lines;
       const lines = wrapLines(content, width);
-      byseq.set(seq, { content, lines });
+      byseq.set(seq, { content, width, lines });
       return lines;
     },
     prune(firstSeq) {
@@ -131,48 +185,46 @@ export function createEntryWrapCache(): EntryWrapCache {
   };
 }
 
-// The thinking cap: across every thinking entry plus the live currentThinking
-// run, only the last THINKING_TAIL_LINES display lines survive; the first
-// visible one carries the dim ellipsis marker. Segments outside the window
-// render nothing, so interleaved thinking keeps its position in the flow.
-interface ThinkingSegment {
-  content: string;
-  /** Set for transcript entries (cacheable); absent for the live run. */
-  seq?: number;
-}
-
-function thinkingKeptLines(
-  segments: ThinkingSegment[],
+// One entry as its body lines, whatever its kind: a text or thinking block
+// renders whole, a tool entry renders as its call plus whatever outcome it
+// already has. Shared by the history and the in-memory entries, which render
+// the same way — history entries only bring their own (lower) seq.
+function entryLines(
+  entry: TranscriptEntry,
   width: number,
   theme: PeekTheme,
+  hideThinking: boolean,
+  collapseTools: boolean,
   wrap: Pick<EntryWrapCache, "lines">,
-): string[][] {
-  const raw: string[][] = segments.map(() => []);
-  let need = THINKING_TAIL_LINES;
-  let oldest = -1;
-  // Walk from the newest segment, wrapping only until the tail is full.
-  for (let i = segments.length - 1; i >= 0 && need > 0; i--) {
-    const seg = segments[i];
-    const lines = seg.seq !== undefined ? wrap.lines(seg.seq, seg.content, width) : wrapLines(seg.content, width);
-    if (lines.length === 0) continue;
-    raw[i] = lines.slice(-need);
-    need -= raw[i].length;
-    oldest = i;
-  }
-  return raw.map((lines, i) => {
-    if (i !== oldest) return lines.map((l) => theme.fg("dim", l));
-    return [theme.fg("dim", `\u2026 ${lines[0].trim()}`), ...lines.slice(1).map((l) => theme.fg("dim", l))];
-  });
+): string[] {
+  if (entry.kind === "text") return wrap.lines(entry.seq, entry.content, width) as string[];
+  if (entry.kind === "thinking") return thinkingLines(entry.content, entry.seq, width, theme, hideThinking, wrap);
+  return toolLines(entry, width, theme, collapseTools, wrap);
 }
 
-// Builds the FULL body line list (no tail slice, no elision line): entries
-// in order, live streaming tails after them (only while the state is live),
-// plus how many entries the transcript's ring buffer already dropped.
-// Prefs gates: hideThinking drops thinking entries and the live thinking run
-// entirely; toolsExpanded === false drops tool-end result lines (the
-// single-line tool-start ▸ entries stay). The settled final result line is
-// appended AFTER the scroll slice (see buildPeekLines) so it never scrolls
-// off.
+// Entries the view knows exist but has not loaded. While history is not paged
+// that is the ring's own dropped count; with pages loaded it is whatever the
+// oldest loaded page does not cover — and nothing at all once the file's start
+// is reached, whatever the ring counted, because no older entry exists.
+function elidedEntries(
+  transcript: TranscriptState | undefined,
+  history: readonly TranscriptEntry[],
+  reachedStart: boolean,
+): number {
+  if (reachedStart) return 0;
+  if (history.length === 0) return transcript?.dropped ?? 0;
+  const watermark = transcript?.entries[0]?.seq ?? 0;
+  return Math.max(0, watermark - history.length);
+}
+
+// Builds the FULL body line list (no tail slice, no elision line): one block
+// of lines per transcript entry, in entry order, then the live streaming
+// tails (only while the state is live), plus how many entries the transcript's
+// ring buffer already dropped. Prefs gates: hideThinking renders a thinking
+// block as its one-line marker; toolsExpanded === false renders a tool result
+// as its counted line, keeping the call line either way. The settled final
+// result line is appended AFTER the scroll slice (see buildPeekLines) so it
+// never scrolls off.
 function buildFullBody(
   job: JobSnapshot,
   transcript: TranscriptState | undefined,
@@ -180,61 +232,41 @@ function buildFullBody(
   width: number,
   prefs: PeekRenderPrefs | undefined,
   wrap: Pick<EntryWrapCache, "lines">,
+  history: readonly TranscriptEntry[] = [],
+  historyReachedStart = false,
 ): { body: string[]; dropped: number } {
   const settled = !isActive(job.state);
   const hideThinking = prefs?.hideThinking === true;
   const collapseTools = prefs?.toolsExpanded === false;
-  const hasContent = transcript !== undefined &&
-    (transcript.entries.length > 0 || transcript.currentText !== "" || transcript.currentThinking !== "");
+  const hasContent = history.length > 0 ||
+    (transcript !== undefined &&
+      (transcript.entries.length > 0 || transcript.currentText !== "" || transcript.currentThinking !== ""));
 
   if (!hasContent) {
     // Never blank: the task's first line stands in until anything streams.
-    return { body: [theme.fg("dim", firstLine(job.task.task))], dropped: transcript?.dropped ?? 0 };
+    const dropped = transcript?.dropped ?? 0;
+    return { body: [theme.fg("dim", firstLine(job.task.task))], dropped };
   }
 
-  // Blocks keep the render order: plain line groups and thinking slots,
-  // whose lines are only known after the global thinking cap is computed.
-  const blocks: Array<{ kind: "lines"; lines: readonly string[] } | { kind: "thinking"; index: number }> = [];
-  const thinkingSegments: ThinkingSegment[] = [];
-  for (const e of transcript.entries) {
-    if (e.kind === "thinking") {
-      if (!hideThinking) {
-        blocks.push({ kind: "thinking", index: thinkingSegments.length });
-        thinkingSegments.push({ content: e.content, seq: e.seq });
-      }
-    } else if (e.kind === "text") {
-      blocks.push({ kind: "lines", lines: wrap.lines(e.seq, e.content, width) });
-    } else if (e.kind === "tool-start") {
-      blocks.push({ kind: "lines", lines: [`\u25b8 ${e.label}`] });
-    } else if (!collapseTools) {
-      // Per-tool duration (pi >= 1.1.0): appended only when the entry
-      // carries it — hosts without the field render the same line as
-      // before. Nested tool calls make their own entries, each with its
-      // own durationMs, so no line can carry a misattributed duration.
-      const duration = e.durationMs !== undefined ? ` \u00b7 ${formatToolDuration(e.durationMs)}` : "";
-      blocks.push({
-        kind: "lines",
-        lines: [e.ok ? theme.fg("dim", `\u25aa ${e.summary}${duration}`) : theme.fg("error", `\u25aa ${e.summary}${duration}`)],
-      });
-    }
-  }
-
-  // Live streaming tails ("en vivo") — only while the job is still going.
-  if (!settled) {
-    if (transcript.currentThinking !== "" && !hideThinking) {
-      blocks.push({ kind: "thinking", index: thinkingSegments.length });
-      thinkingSegments.push({ content: transcript.currentThinking });
-    }
-    if (transcript.currentText !== "") blocks.push({ kind: "lines", lines: wrapLines(transcript.currentText, width) });
-  }
-
-  const kept = thinkingKeptLines(thinkingSegments, width, theme, wrap);
+  // Loaded history first (it is older than everything memory holds), then the
+  // in-memory entries in their own order.
   const body: string[] = [];
-  for (const block of blocks) {
-    body.push(...(block.kind === "lines" ? block.lines : kept[block.index]));
+  for (const e of history) body.push(...entryLines(e, width, theme, hideThinking, collapseTools, wrap));
+  for (const e of transcript?.entries ?? []) {
+    body.push(...entryLines(e, width, theme, hideThinking, collapseTools, wrap));
   }
 
-  return { body, dropped: transcript.dropped };
+  // Live streaming tails ("en vivo") — only while the job is still going, and
+  // after the settled entries, because the block they belong to has not
+  // closed yet. The thinking tail follows the same hidden/shown gate.
+  if (!settled && transcript !== undefined) {
+    if (transcript.currentThinking !== "") {
+      body.push(...thinkingLines(transcript.currentThinking, undefined, width, theme, hideThinking, wrap));
+    }
+    if (transcript.currentText !== "") body.push(...wrapLines(transcript.currentText, width));
+  }
+
+  return { body, dropped: elidedEntries(transcript, history, historyReachedStart) };
 }
 
 /** Draws the complete peek window frame: 1-cell box borders with a title
@@ -351,7 +383,8 @@ export interface PeekOverlayDeps {
   now: () => number;
   schedule: (fn: () => void, ms: number) => unknown;
   cancel: (handle: unknown) => void;
-  /** Live render prefs — read fresh on every render, never cached. */
+  /** Render prefs: tool expansion is read on every render, thinking
+   * visibility only once, as the window's initial seed. */
   getPrefs?: () => PeekRenderPrefs | undefined;
   /** Initial scroll offset: full-body lines up from the bottom (0 follows). */
   scrollOffset?: number;
@@ -361,6 +394,11 @@ export interface PeekOverlayDeps {
    * main view's tool-expansion toggle (optional like onScroll, so test
    * fakes keep compiling without it). */
   onToggleTools?: () => void;
+  /** Older history of the same run (src/session-history.ts), when the job's
+   * child session persists. Absent = memory-only scrolling, the unchanged
+   * behaviour: the window pages towards the past only once the scroll reaches
+   * the top of what the in-memory transcript still holds. */
+  history?: SessionHistory;
 }
 
 interface FrameKey {
@@ -368,6 +406,11 @@ interface FrameKey {
   state: JobState;
   usage: JobSnapshot["progress"]["usage"];
   transcript: TranscriptState | undefined;
+  /** Loaded history: its length and whether it reached the start of the file
+   * are the frame's own version — a page can change what the frame draws
+   * without touching the transcript or the scroll offset. */
+  history: number;
+  historyReachedStart: boolean;
   hideThinking: boolean;
   toolsExpanded: boolean | undefined;
   scrollOffset: number;
@@ -377,6 +420,7 @@ interface FrameKey {
 
 function sameKey(a: FrameKey, b: FrameKey): boolean {
   return a.id === b.id && a.state === b.state && a.usage === b.usage && a.transcript === b.transcript &&
+    a.history === b.history && a.historyReachedStart === b.historyReachedStart &&
     a.hideThinking === b.hideThinking && a.toolsExpanded === b.toolsExpanded &&
     a.scrollOffset === b.scrollOffset && a.bucket === b.bucket && a.theme === b.theme;
 }
@@ -395,10 +439,38 @@ export class PeekOverlayComponent {
   private done: PeekDone;
   private deps: PeekOverlayDeps;
   private scrollOffset: number;
+  // Thinking visibility: the window's own state, seeded once from the global
+  // pref and flipped by Ctrl+T. The host exposes no extension-visible setter
+  // for hideThinkingBlock, so a toggle here cannot be a global change — and
+  // it must not be: a later getPrefs() moves no open window, while a fresh
+  // window seeds again from whatever the pref says at that point.
+  private thinkingHidden: boolean;
   // Scroll capacity, re-derived on every render (the full body grows and
   // shrinks); until the first render arrives there is nothing to scroll.
   private scrollCap = 0;
   private wrapCache = createEntryWrapCache();
+  // Scroll-back state: a page is in flight, and whether the first one was
+  // already asked for (the pager owns the cursor after that, so later pages
+  // are requested with skipFromEnd 0).
+  private historyLoading = false;
+  private historyPaged = false;
+  // Entries loaded from the child session, oldest first and already numbered:
+  // they render before the in-memory ones (see applyPage).
+  private historyEntries: TranscriptEntry[] = [];
+  private historyReachedStart = false;
+  // The next seq a loaded entry gets: one below the previous page's oldest.
+  private historyNextSeq: number | undefined;
+  // Lines a page prepended above the window, applied by the next render so the
+  // reader keeps the view they had.
+  private pendingShift = 0;
+  // Set by dispose(): a page that lands afterwards is dropped instead of
+  // rendering into a window the host already closed.
+  private disposed = false;
+  // Last render's shape, so a page landing between two renders measures the
+  // lines it added at the width the window is actually shown at.
+  private lastInner = 0;
+  private lastPrefs: PeekRenderPrefs | undefined;
+  private lastBodyLines = 0;
   // Last frame computed, and the key of the last render (tick compares it).
   private frame: { key: FrameKey; width: number; lines: string[] } | undefined;
 
@@ -415,6 +487,7 @@ export class PeekOverlayComponent {
     this.done = done;
     this.deps = deps;
     this.scrollOffset = deps.scrollOffset ?? 0;
+    this.thinkingHidden = deps.getPrefs?.()?.hideThinking === true;
     this.timer = this.deps.schedule(() => this.tick(), PULSE_MS);
   }
 
@@ -427,7 +500,9 @@ export class PeekOverlayComponent {
       state: job.state,
       usage: job.progress.usage,
       transcript,
-      hideThinking: prefs?.hideThinking === true,
+      history: this.historyEntries.length,
+      historyReachedStart: this.historyReachedStart,
+      hideThinking: this.thinkingHidden,
       toolsExpanded: prefs?.toolsExpanded,
       scrollOffset: this.scrollOffset,
       bucket: isSettled(job.state) ? "settled" : Math.floor((this.deps.now() - job.startedAt) / 1000),
@@ -470,19 +545,50 @@ export class PeekOverlayComponent {
         width,
       );
     }
-    // Prefs are read live on every render; the scroll offset is clamped
-    // against the (text-dependent) cap before it reaches the body slice. The
-    // cap is measured at the body's own wrap width (the frame's inner width).
+    // Tool expansion is read live on every render, thinking visibility comes
+    // from the window's own state; the scroll offset is clamped against the
+    // (text-dependent) cap before it reaches the body slice. The cap is
+    // measured at the body's own wrap width (the frame's inner width).
+    //
+    // A page landed since the last frame: its lines went in ABOVE the window,
+    // so the offset grows by them (clamped against the new cap below) and the
+    // reader keeps the line they were on, instead of the view jumping.
+    if (this.pendingShift !== 0) {
+      this.scrollOffset += this.pendingShift;
+      this.pendingShift = 0;
+    }
     const prefs = this.deps.getPrefs?.();
+    const renderPrefs: PeekRenderPrefs = { hideThinking: this.thinkingHidden, toolsExpanded: prefs?.toolsExpanded };
     const transcript = this.deps.getTranscript();
-    const key = this.frameKey(job, transcript, prefs);
+    const key = this.frameKey(job, transcript, renderPrefs);
     if (this.frame && this.frame.width === width && sameKey(this.frame.key, key)) return this.frame.lines.slice();
 
     const inner = Math.max(1, Math.max(4, width) - 4);
-    const { body, dropped } = buildFullBody(job, transcript, this.theme, inner, prefs, this.wrapCache);
+    const { body, dropped } = buildFullBody(
+      job,
+      transcript,
+      this.theme,
+      inner,
+      renderPrefs,
+      this.wrapCache,
+      this.historyEntries,
+      this.historyReachedStart,
+    );
+    this.lastInner = inner;
+    this.lastPrefs = renderPrefs;
+    this.lastBodyLines = body.length;
+    // Prune at the OLDEST rendered seq, which is a loaded history entry when
+    // there is one: the loaded entries are numbered below the transcript's own,
+    // so pruning at the transcript's first seq would drop them on every render.
     const firstSeq = transcript?.entries[0]?.seq;
-    if (firstSeq === undefined) this.wrapCache.clear();
-    else this.wrapCache.prune(firstSeq);
+    const oldestLoaded = this.historyEntries[0]?.seq;
+    const pruneFloor = firstSeq === undefined
+      ? oldestLoaded
+      : oldestLoaded === undefined
+        ? firstSeq
+        : Math.min(firstSeq, oldestLoaded);
+    if (pruneFloor === undefined) this.wrapCache.clear();
+    else this.wrapCache.prune(pruneFloor);
     this.scrollCap = scrollCapOf(body);
     const offset = this.clampScroll(this.scrollOffset, this.scrollCap);
     const lines = assemblePeekFrame(job, body, dropped, this.deps.now(), this.theme, width, offset);
@@ -503,6 +609,81 @@ export class PeekOverlayComponent {
   private stepScroll(delta: number): void {
     this.scrollOffset = this.clampScroll(this.scrollOffset + delta, this.scrollCap);
     this.deps.onScroll?.(this.scrollOffset);
+    // Towards the past and now at the top of what memory holds: the older
+    // entries the ring already dropped come from the child session file.
+    if (delta > 0 && this.scrollOffset >= this.scrollCap) this.maybeLoadHistory();
+  }
+
+  // Asks the pager for the entries older than the ones memory covers, at most
+  // one page at a time: a request already in flight is what the next press at
+  // the top waits for.
+  private maybeLoadHistory(): void {
+    const history = this.deps.history;
+    if (!history || this.historyLoading) return;
+    // Nothing was ever elided and nothing was loaded: the file holds nothing
+    // memory does not already have.
+    const transcript = this.deps.getTranscript();
+    if ((transcript?.dropped ?? 0) === 0 && !this.historyPaged) return;
+    // The first page starts right before the entries memory covers; from then
+    // on the pager continues at its own cursor.
+    const skipFromEnd = this.historyPaged ? 0 : (transcript?.entries.length ?? 0);
+    this.historyLoading = true;
+    this.historyPaged = true;
+    history.page(skipFromEnd, HISTORY_PAGE_ENTRIES).then(
+      (page) => {
+        this.historyLoading = false;
+        this.applyPage(page);
+      },
+      () => {
+        this.historyLoading = false;
+      },
+    );
+  }
+
+  // The seq the oldest in-memory entry carries: the ring's dropped count, and
+  // therefore the number the loaded entries count down from.
+  private watermark(): number {
+    const transcript = this.deps.getTranscript();
+    return transcript?.entries[0]?.seq ?? transcript?.dropped ?? 0;
+  }
+
+  // A page that landed. Its entries are older than everything memory holds, so
+  // they are prepended and numbered DOWNWARD from the watermark: disjoint from
+  // the in-memory seqs and stable across renders, which is what keeps the wrap
+  // cache valid (it keys on seq).
+  private applyPage(page: HistoryPage | undefined): void {
+    if (page === undefined || this.disposed) return;
+    if (page.entries.length > 0) {
+      let seq = this.historyNextSeq ?? this.watermark();
+      const stamped: TranscriptEntry[] = new Array(page.entries.length);
+      for (let i = page.entries.length - 1; i >= 0; i -= 1) {
+        seq -= 1;
+        stamped[i] = { ...page.entries[i], seq } as TranscriptEntry;
+      }
+      this.historyNextSeq = seq;
+      this.historyEntries = [...stamped, ...this.historyEntries];
+      this.pendingShift += this.addedLines();
+    }
+    this.historyReachedStart = page.reachedStart;
+    this.tui.requestRender();
+  }
+
+  // Body lines the prepend just added, measured at the width of the last
+  // render: the next frame shifts the offset by them so the viewport stays put.
+  private addedLines(): number {
+    const job = this.deps.getJob();
+    if (job === undefined || this.lastInner === 0) return 0;
+    const { body } = buildFullBody(
+      job,
+      this.deps.getTranscript(),
+      this.theme,
+      this.lastInner,
+      this.lastPrefs,
+      this.wrapCache,
+      this.historyEntries,
+      this.historyReachedStart,
+    );
+    return Math.max(0, body.length - this.lastBodyLines);
   }
 
   handleInput(data: string): void {
@@ -539,12 +720,19 @@ export class PeekOverlayComponent {
       this.stepScroll(-page);
       return;
     }
-    // Any other input is ignored. That includes Ctrl+T (thinking
-    // visibility): the host keybinding matches, but there is no
-    // extension-visible setter for hideThinkingBlock (pi.getSettings()
-    // returns a copy; SettingsManager.setHideThinkingBlock is internal),
-    // so it is not supported while the peek window is open — close it
-    // (Esc/q) and press Ctrl+T in the main UI.
+    // Thinking visibility (Ctrl+T by default), resolved through the injected
+    // keybindings. There is no extension-visible setter for
+    // hideThinkingBlock (pi.getSettings() returns a copy;
+    // SettingsManager.setHideThinkingBlock is internal), so the window flips
+    // its own flag. The cached frame is dropped because it was built from the
+    // other state; the window itself stays open (no stopPulse, no done, no
+    // scrollOffset move).
+    if (this.keybindings.matches(data, "app.thinking.toggle")) {
+      this.thinkingHidden = !this.thinkingHidden;
+      this.frame = undefined;
+      return;
+    }
+    // Any other input is ignored: the window has no further keys.
   }
 
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
@@ -566,6 +754,7 @@ export class PeekOverlayComponent {
   }
 
   dispose(): void {
+    this.disposed = true;
     this.stopPulse();
   }
 }
@@ -591,6 +780,11 @@ export interface PeekManagerDeps {
   /** Live peek render prefs (thinking visibility / tool expansion); each
    * window reads them through its component on every render. */
   getRenderPrefs?: () => PeekRenderPrefs;
+  /** Builds the history pager for one job's child session — the on-disk
+   * resolution lives in extensions/index.ts (src/session-history.ts owns the
+   * read). Undefined = that job has no persisted child session, so its window
+   * scrolls the in-memory transcript alone. */
+  createHistory?: (job: JobSnapshot) => SessionHistory | undefined;
 }
 
 export interface PeekManager {
@@ -616,6 +810,7 @@ export function createPeekManager(deps: PeekManagerDeps): PeekManager {
 
   function openWith(
     ui: PeekManagerUi,
+    job: JobSnapshot,
     getJob: () => JobSnapshot | undefined,
     getTranscript: () => TranscriptState | undefined,
   ): void {
@@ -627,6 +822,8 @@ export function createPeekManager(deps: PeekManagerDeps): PeekManager {
         schedule: deps.schedule,
         cancel: deps.cancel,
         getPrefs: () => deps.getRenderPrefs?.(),
+        // The pager is built once per open, from the job the window shows.
+        history: deps.createHistory?.(job),
         // Parity with the host's own Ctrl+O: flipping the main view's
         // toggle triggers the host re-render, and the window reads the
         // prefs fresh on its next frame — no local state to keep.
@@ -642,10 +839,10 @@ export function createPeekManager(deps: PeekManagerDeps): PeekManager {
   }
 
   return {
-    open(_job, getJob, getTranscript) {
+    open(job, getJob, getTranscript) {
       const ui = deps.getUi();
       if (!ui) return false;
-      openWith(ui, getJob, getTranscript); // one mode only: the fullscreen takeover
+      openWith(ui, job, getJob, getTranscript); // one mode only: the fullscreen takeover
       return true;
     },
     close() {

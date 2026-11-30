@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   discoverAgents,
+  findProjectAgentsDirs,
   loadSettings,
   applyOverrides,
   applyInvocationOverride,
@@ -1759,6 +1760,132 @@ test("loadSettings: model \"inherit\" yields no model on the merged agent", asyn
 
     const [applied] = applyOverrides([baseAgent], settings.agentOverrides);
     assert.equal(applied!.model, undefined);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Independent expectation for the walks that reach the filesystem root: reads
+// the real filesystem above the fixture instead of predicting what is there.
+function existingAgentsDirsAbove(startDir: string): string[] {
+  const found: string[] = [];
+  let current = path.dirname(startDir);
+  for (;;) {
+    const candidate = path.join(current, ".pi", "agents");
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) found.push(candidate);
+    const parent = path.dirname(current);
+    if (parent === current) return found;
+    current = parent;
+  }
+}
+
+test("findProjectAgentsDirs: .pi/agents directories from cwd up to the repository root come back nearest-first", async () => {
+  const dir = makeTmpDir();
+  try {
+    const repo = path.join(dir, "repo");
+    fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(repo, ".pi", "agents"), { recursive: true });
+    const sub = path.join(repo, "sub");
+    fs.mkdirSync(path.join(sub, ".pi", "agents"), { recursive: true });
+
+    const dirs = await findProjectAgentsDirs(sub);
+
+    assert.deepStrictEqual(dirs, [path.join(sub, ".pi", "agents"), path.join(repo, ".pi", "agents")]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("findProjectAgentsDirs: a .git file (worktree) marks the repository root exactly like a .git directory", async () => {
+  const dir = makeTmpDir();
+  try {
+    const repo = path.join(dir, "repo");
+    fs.mkdirSync(path.join(repo, ".pi", "agents"), { recursive: true });
+    fs.writeFileSync(path.join(repo, ".git"), "gitdir: /elsewhere/.git/worktrees/wt\n", "utf8");
+    const sub = path.join(repo, "sub");
+    fs.mkdirSync(path.join(sub, ".pi", "agents"), { recursive: true });
+    // A .pi/agents above the worktree root would show up here if the walk read
+    // the .git file as "not a repository" and kept climbing.
+    fs.mkdirSync(path.join(dir, ".pi", "agents"), { recursive: true });
+
+    const dirs = await findProjectAgentsDirs(sub);
+
+    assert.deepStrictEqual(dirs, [path.join(sub, ".pi", "agents"), path.join(repo, ".pi", "agents")]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("findProjectAgentsDirs: with no .git anywhere the walk reaches the filesystem root and keeps every ancestor that has .pi/agents", async () => {
+  const dir = makeTmpDir();
+  try {
+    const outer = path.join(dir, "outer");
+    const leaf = path.join(outer, "leaf");
+    fs.mkdirSync(path.join(outer, ".pi", "agents"), { recursive: true });
+    fs.mkdirSync(path.join(leaf, ".pi", "agents"), { recursive: true });
+
+    const dirs = await findProjectAgentsDirs(leaf);
+
+    assert.deepStrictEqual(dirs, [
+      path.join(leaf, ".pi", "agents"),
+      path.join(outer, ".pi", "agents"),
+      ...existingAgentsDirsAbove(dir),
+    ]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("findProjectAgentsDirs: the repository root contributes its own .pi/agents, while an ancestor above the root is excluded", async () => {
+  const dir = makeTmpDir();
+  try {
+    fs.mkdirSync(path.join(dir, ".pi", "agents"), { recursive: true });
+    const repo = path.join(dir, "repo");
+    fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(repo, ".pi", "agents"), { recursive: true });
+    const sub = path.join(repo, "sub");
+    fs.mkdirSync(sub, { recursive: true });
+
+    const dirs = await findProjectAgentsDirs(sub);
+
+    assert.deepStrictEqual(dirs, [path.join(repo, ".pi", "agents")]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("findProjectAgentsDirs: ancestors without .pi/agents are skipped without error or warning", async (t) => {
+  const dir = makeTmpDir();
+  try {
+    const repo = path.join(dir, "repo");
+    fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(repo, ".pi", "agents"), { recursive: true });
+    // Two ancestors between cwd and the root carry no .pi/agents: the walk has
+    // to cross them silently.
+    const leaf = path.join(repo, "sub", "leaf");
+    fs.mkdirSync(leaf, { recursive: true });
+
+    const warnSpy = t.mock.method(console, "warn");
+
+    const dirs = await findProjectAgentsDirs(leaf);
+
+    assert.deepStrictEqual(dirs, [path.join(repo, ".pi", "agents")]);
+    assert.equal(warnSpy.mock.calls.length, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("findProjectAgentsDirs: a nonexistent cwd does not throw and still collects the ancestors that exist", async () => {
+  const dir = makeTmpDir();
+  try {
+    fs.mkdirSync(path.join(dir, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(dir, ".pi", "agents"), { recursive: true });
+
+    const dirs = await findProjectAgentsDirs(path.join(dir, "missing", "deeper"));
+
+    assert.equal(Array.isArray(dirs), true);
+    assert.deepStrictEqual(dirs, [path.join(dir, ".pi", "agents")]);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

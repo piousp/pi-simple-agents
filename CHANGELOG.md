@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.6.0
+
+- New: agents defined in `<project>/.pi/agents` are discovered (nearest directory first, project over user) when the project is trusted.
+- New: the `timeoutMs` ceiling is now 24 hours (`86400000` ms); values above it still clamp with a warning.
+- New: `/subagents peek` renders the run as a live view, one entry per text block, thinking block and tool call, with full tool output instead of a 200-char preview.
+- New: `Ctrl+T` in the peek window toggles thinking for that window only, and the footer advertises the key.
+- New: scrolling to the top of the peek window pages older entries out of the run's persisted child session.
+- Internal: `TranscriptEntry` is now `text`/`thinking`/`tool` (a `tool` entry carries an optional `result`), `TOOL_RESULT_MAX_CHARS` and `SEGMENT_SPLIT_CHARS` are gone, and the transcript budget is 512 000 chars with the newest entry kept even when it alone exceeds it.
+
 ## 1.5.11
 
 - Fix: an errored or retried message no longer pastes its partial text onto the retry or drops the next block.

@@ -229,6 +229,18 @@ test("resolveTimeoutMs: very large finite value clamps to MAX_TIMEOUT_MS", (t) =
   assert.equal(warnSpy.mock.callCount(), 1);
 });
 
+test("MAX_TIMEOUT_MS: the ceiling is 24 hours (86400000 ms)", () => {
+  assert.equal(MAX_TIMEOUT_MS, 86_400_000);
+});
+
+test("resolveTimeoutMs: 86400000 passes through silently and 86400001 clamps to it with one warning", (t) => {
+  const warnSpy = t.mock.method(console, "warn", () => {});
+  assert.equal(resolveTimeoutMs(86_400_000), 86_400_000);
+  assert.equal(warnSpy.mock.callCount(), 0);
+  assert.equal(resolveTimeoutMs(86_400_001), 86_400_000);
+  assert.equal(warnSpy.mock.callCount(), 1);
+});
+
 test("resolveTimeoutMs: Infinity still falls back to default, not the ceiling", (t) => {
   const warnSpy = t.mock.method(console, "warn", () => {});
   assert.equal(resolveTimeoutMs(Infinity), DEFAULT_TIMEOUT_MS);

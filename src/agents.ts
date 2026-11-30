@@ -267,6 +267,31 @@ export function discoverAgents(
   });
 }
 
+/**
+ * Every `<ancestor>/.pi/agents` directory from `cwd` up to the repository root,
+ * nearest-first. A `.git` entry marks the root and is the last ancestor
+ * visited: as a directory, or as the file a worktree carries. With no `.git`
+ * anywhere the walk runs to the filesystem root. Paths only — reading the
+ * agents and deciding trust belong to the caller. Unreadable or missing
+ * ancestors are skipped, never thrown.
+ */
+export async function findProjectAgentsDirs(cwd: string): Promise<string[]> {
+  const found: string[] = [];
+  let current = path.resolve(cwd);
+
+  for (;;) {
+    const agentsDir = path.join(current, ".pi", "agents");
+    const agentsDirStat = await statFile(agentsDir);
+    if (agentsDirStat?.isDirectory()) found.push(agentsDir);
+
+    if (await statFile(path.join(current, ".git"))) return found;
+
+    const parent = path.dirname(current);
+    if (parent === current) return found;
+    current = parent;
+  }
+}
+
 function mergeOverrides(base: AgentOverrides, top: AgentOverrides): AgentOverrides {
   const merged: AgentOverrides = { ...base };
   for (const [agentName, partial] of Object.entries(top)) {

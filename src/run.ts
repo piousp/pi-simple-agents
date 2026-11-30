@@ -102,7 +102,7 @@ export function awaitAtMost(
 }
 
 export const DEFAULT_TIMEOUT_MS = 600_000; // 10 min.
-export const MAX_TIMEOUT_MS = 7_200_000; // 2h ceiling, enforced here for every layer (frontmatter/settings/param).
+export const MAX_TIMEOUT_MS = 86_400_000; // 24h ceiling, enforced here for every layer (frontmatter/settings/param).
 
 /** Finite and strictly positive: the shape every timeout layer agrees on. */
 function isPositiveFiniteNumber(value: unknown): value is number {

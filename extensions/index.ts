@@ -16,9 +16,10 @@ import { createJobRegistry, createSettleBarrier, isActive, type JobSnapshot, typ
 import { createJobWidget } from "../src/job-widget.ts";
 import { buildJobListText, buildJobStatusText, buildSubagentSessionText, buildSubagentStatusText, buildHelpText, parseSubagentsCommand, describeCancelResult, describeInjectResult, describeClearResult, jobNotFoundText, NO_JOBS_TEXT, resolveAutoTarget, resolveActiveTarget, ambiguousJobsText, buildRelaunchCandidatesText, buildRelaunchResultText, resolveRelaunchTarget, relaunchNotFoundText, notContinuableText, consumedOrphanText, noTaskText, agentNameNotOnDiskText, isConsumedOrphan, outOfRangeRelaunchFields, NO_RETRYABLE_RUNS_TEXT, NO_CONTINUABLE_RUNS_TEXT, type SubagentStatusAccumulator, type RelaunchKind } from "../src/job-view.ts";
 import { addUsageToTotals, buildSubagentSessionReport, buildRelaunchCandidates, type ReconcileFs, type SessionEntry, type SubagentRelaunchCandidate } from "../src/session-reconcile.ts";
-import { runIdDirName } from "../src/subagent-session.ts";
+import { expectedChildSessionFile, runIdDirName } from "../src/subagent-session.ts";
 import type { AgentConfig } from "../src/agents.ts";
 import { createPeekManager } from "../src/peek-window.ts";
+import { createFileSessionHistory, resolveSessionHistoryFile, type SessionHistory } from "../src/session-history.ts";
 import { PLAIN_THEME, type ProgressTheme } from "../src/progress.ts";
 import { buildSubagentToolDescription, SUBAGENT_JOB_DESCRIPTION } from "../src/tool-description.ts";
 import { toErrorMessage } from "../src/warn.ts";
@@ -143,7 +144,7 @@ const overrideProperties = {
   timeoutMs: Type.Optional(Type.Integer({
     minimum: 1,
     maximum: MAX_TIMEOUT_MS,
-    description: `Optional per-invocation timeout override, in milliseconds (max ${MAX_TIMEOUT_MS}, i.e. 2 hours — values above this are clamped with a warning). Limits how long the run's prompt execution may take before it settles as an error. Takes precedence over the agent's configured timeoutMs. Omit to inherit.`,
+    description: `Optional per-invocation timeout override, in milliseconds (max ${MAX_TIMEOUT_MS}, i.e. 24 hours — values above this are clamped with a warning). Limits how long the run's prompt execution may take before it settles as an error. Takes precedence over the agent's configured timeoutMs. Omit to inherit.`,
   })),
 };
 
@@ -294,6 +295,10 @@ type JobActionContext = {
       retry/continue relaunch records the same task model a first launch does.
       Optional: test fakes carry none. */
   parentModel?: string;
+  /** ctx.isProjectTrusted of the context that invoked the action, so a
+      retry/continue resolves the same project-local `.pi/agents` a first
+      launch did. Optional: test fakes carry none, which reads as untrusted. */
+  isProjectTrusted?: () => boolean;
 };
 
 export default async function (
@@ -368,6 +373,28 @@ export default async function (
       hideThinking: pi.getSettings().hideThinkingBlock === true,
       toolsExpanded: uiRef?.ui?.getToolsExpanded?.() ?? true,
     }),
+    // Scroll-back into the child's own session file: the launch stored the
+    // path it PREDICTED (<childDir>/session.jsonl), which is not always the
+    // file the run wrote — a forked or seeded child names its own file inside
+    // that directory, and at launch time neither exists yet — so the resolver
+    // is asked, once per pager, at the first page request. A run with no
+    // persisted session, or a directory with nothing in it, yields no pager and
+    // the window scrolls the transcript alone: no error, no warning.
+    createHistory: (job) => {
+      const expected = job.sessionFile;
+      if (expected === undefined) return undefined;
+      let pager: SessionHistory | undefined;
+      return {
+        async page(skipFromEnd, count) {
+          if (pager === undefined) {
+            const file = await resolveSessionHistoryFile(expected);
+            if (file === undefined) return undefined;
+            pager = createFileSessionHistory(file);
+          }
+          return pager.page(skipFromEnd, count);
+        },
+      };
+    },
     schedule: (fn, ms) => {
       const handle = setTimeout(fn, ms);
       handle.unref?.();
@@ -451,6 +478,11 @@ export default async function (
     return jobs.start({
       runId: input.runId,
       task: jobTaskOf(input.agent, input.params, input.parentModel),
+      // Where this run's child session is expected to persist, derived from the
+      // caller session file captured at launch (src/subagent-session.ts). Absent
+      // for a memory-only caller session; /subagents peek then scrolls back from
+      // the in-memory transcript alone.
+      sessionFile: expectedChildSessionFile(input.callerSessionFile, input.runId),
       // Deliberately NOT the tool call's own `signal`: coupling them would
       // abort the job the instant this launching turn ends. Only
       // /subagents cancel and shutdown should abort a background job.
@@ -509,8 +541,10 @@ export default async function (
     // (orphans labeled "running" when a live registry job owns the
     // runId — those are live work, not relaunch candidates). A relaunch
     // goes through the SAME registry-load path the tool call itself
-    // does, so the agent config resolves identically.
-    const { agents: availableAgents } = await registry.load(ctx.cwd);
+    // does, trust included, so the agent config resolves identically.
+    const { agents: availableAgents } = await registry.load(ctx.cwd, {
+      projectTrusted: ctx.isProjectTrusted?.() === true,
+    });
     const candidates = buildRelaunchCandidates(sessionFile, nodeReconcileFs(), activeRunAgents());
     // Consumed orphans vanish from the auto/bare pools (they are done
     // — each interrupted child can be branch-continued or re-dispatched
@@ -688,54 +722,76 @@ export default async function (
     return handleRelaunch(RELAUNCH_SPECS[action], { kind: action, id }, ctx);
   }
 
+  // One definition, registered at most twice: at setup (global agents only —
+  // there is no context yet, so no trust to read) and again on session_start
+  // once the host's trust switch is readable. The host upserts tools by name,
+  // so the refresh never leaves a window without the tool; the setup call is
+  // the fallback for a host that never emits session_start.
+  function registerSubagentTool(description: string): void {
+    pi.registerTool({
+      name: SUBAGENT_TOOL_NAME,
+      label: "Subagent",
+      description,
+      parameters: SubagentParams,
+      renderCall: createRenderSubagentCall(getAgents),
+      renderResult: renderSubagentResult,
+      execute: async (toolCallId, rawParams, _signal, _onUpdate, ctx) => {
+        captureUi(ctx);
+        if (!modelRuntimeResult.ok) {
+          return errorResult(`failed to initialize model runtime: ${modelRuntimeResult.error}`);
+        }
+
+        const parsedParams = validateSubagentParams(rawParams);
+        if (!parsedParams.ok) {
+          return errorResult(parsedParams.error);
+        }
+        const params = parsedParams.value;
+
+        // Project-local `.pi/agents` are read only when pi reports the project
+        // trusted (ctx.isProjectTrusted); absent — older hosts, test fakes —
+        // reads as untrusted, the global agents dir alone.
+        const { agents: availableAgents } = await registry.load(ctx.cwd, {
+          projectTrusted: ctx.isProjectTrusted?.() === true,
+        });
+        const resolved = resolveAgent(params.agent, availableAgents);
+        if (!resolved.ok) {
+          return errorResult(resolved.error);
+        }
+
+        const callerSessionFile = ctx.sessionManager.getSessionFile();
+        const job = launchSubagentJob({
+          params,
+          agent: resolved.value,
+          runId: toolCallId,
+          cwd: ctx.cwd,
+          mode: ctx.mode,
+          callerSessionFile,
+          // Captured synchronously here: the job's run starts in a microtask,
+          // after this handler has already returned (src/background-jobs.ts).
+          hostModelRegistry: ctx.modelRegistry,
+          // …as is the model ref the job views render: the child inherits this
+          // session's model when neither the call nor the agent names one.
+          parentModel: modelRefOf(ctx.model),
+        });
+
+        // The ack records the call's REQUESTED overrides (details.params) so
+        // /subagents retry|continue can relaunch faithfully; the key is
+        // omitted when the call carried no overrides.
+        return buildSubagentAckResult(job, invocationOverrideOf(params));
+      },
+    });
+  }
+
   const [modelRuntimeResult, { agents }] = await Promise.all([runtimePending, registry.load(process.cwd())]);
-  const description = buildSubagentToolDescription(agents);
-  pi.registerTool({
-    name: SUBAGENT_TOOL_NAME,
-    label: "Subagent",
-    description,
-    parameters: SubagentParams,
-    renderCall: createRenderSubagentCall(getAgents),
-    renderResult: renderSubagentResult,
-    execute: async (toolCallId, rawParams, _signal, _onUpdate, ctx) => {
-      captureUi(ctx);
-      if (!modelRuntimeResult.ok) {
-        return errorResult(`failed to initialize model runtime: ${modelRuntimeResult.error}`);
-      }
+  registerSubagentTool(buildSubagentToolDescription(agents));
 
-      const parsedParams = validateSubagentParams(rawParams);
-      if (!parsedParams.ok) {
-        return errorResult(parsedParams.error);
-      }
-      const params = parsedParams.value;
-
-      const { agents: availableAgents } = await registry.load(ctx.cwd);
-      const resolved = resolveAgent(params.agent, availableAgents);
-      if (!resolved.ok) {
-        return errorResult(resolved.error);
-      }
-
-      const callerSessionFile = ctx.sessionManager.getSessionFile();
-      const job = launchSubagentJob({
-        params,
-        agent: resolved.value,
-        runId: toolCallId,
-        cwd: ctx.cwd,
-        mode: ctx.mode,
-        callerSessionFile,
-        // Captured synchronously here: the job's run starts in a microtask,
-        // after this handler has already returned (src/background-jobs.ts).
-        hostModelRegistry: ctx.modelRegistry,
-        // …as is the model ref the job views render: the child inherits this
-        // session's model when neither the call nor the agent names one.
-        parentModel: modelRefOf(ctx.model),
-      });
-
-      // The ack records the call's REQUESTED overrides (details.params) so
-      // /subagents retry|continue can relaunch faithfully; the key is
-      // omitted when the call carried no overrides.
-      return buildSubagentAckResult(job, invocationOverrideOf(params));
-    },
+  // Project agents reach the model's "Available agents" list only here: the
+  // invoking session's context is what says whether the project is trusted.
+  pi.on("session_start", async (_event, ctx) => {
+    const { agents: sessionAgents } = await registry.load(ctx.cwd, {
+      projectTrusted: ctx.isProjectTrusted?.() === true,
+    });
+    registerSubagentTool(buildSubagentToolDescription(sessionAgents));
   });
 
   // The job-management tool: the same seven-action chain /subagents runs, with
@@ -757,7 +813,7 @@ export default async function (
         action,
         id,
         message,
-        { cwd: ctx.cwd, mode: ctx.mode, sessionManager: ctx.sessionManager, theme: PLAIN_THEME, hostModelRegistry: ctx.modelRegistry, parentModel: modelRefOf(ctx.model) },
+        { cwd: ctx.cwd, mode: ctx.mode, sessionManager: ctx.sessionManager, theme: PLAIN_THEME, hostModelRegistry: ctx.modelRegistry, parentModel: modelRefOf(ctx.model), isProjectTrusted: typeof ctx.isProjectTrusted === "function" ? () => ctx.isProjectTrusted() : undefined },
       );
       return { content: [{ type: "text" as const, text }], details: { action, id } };
     },
@@ -843,7 +899,7 @@ export default async function (
         command.kind,
         "id" in command ? command.id : undefined,
         "message" in command ? command.message : undefined,
-        { cwd: ctx.cwd, mode: ctx.mode, sessionManager: ctx.sessionManager, theme: ctx.ui.theme, hostModelRegistry: ctx.modelRegistry, parentModel: modelRefOf(ctx.model) },
+        { cwd: ctx.cwd, mode: ctx.mode, sessionManager: ctx.sessionManager, theme: ctx.ui.theme, hostModelRegistry: ctx.modelRegistry, parentModel: modelRefOf(ctx.model), isProjectTrusted: typeof ctx.isProjectTrusted === "function" ? () => ctx.isProjectTrusted() : undefined },
       );
       ctx.ui.notify(text, level);
     },
