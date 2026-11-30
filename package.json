@@ -6,8 +6,7 @@
   "private": false,
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/piousp/llm-skills.git",
-    "directory": "pi-simple-agents"
+    "url": "git+ssh://git@github.com/piousp/pi-simple-agents.git"
   },
   "keywords": [
     "pi-package",
@@ -19,7 +18,7 @@
     "background-jobs"
   ],
   "pi": {
-    "image": "https://raw.githubusercontent.com/piousp/llm-skills/main/pi-simple-agents/assets/icon.png",
+    "image": "https://raw.githubusercontent.com/piousp/pi-simple-agents/main/assets/icon.png",
     "extensions": [
       "./extensions"
     ],
