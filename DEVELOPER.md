@@ -2161,13 +2161,11 @@ Either one runs alone with `--test-name-pattern`, or by passing the single file 
 ## Releasing
 
 Publishing runs on GitHub Actions through npm trusted publishing (OIDC); there is no `NPM_TOKEN`
-secret anywhere. The workflow is `.github/workflows/publish.yml` at the repository root, and its
-run steps use `pi-simple-agents/` as the working directory, since this package lives in a monorepo
-without a root `package.json`.
+secret anywhere. The workflow is `.github/workflows/publish.yml` at the repository root.
 
 The npm side is a trust relationship configured per package (npmjs.com → the package → Settings →
-Trusted publishing → GitHub Actions): owner `piousp`, repository `llm-skills`, workflow filename
-`publish.yml`, environment left empty, and the allowed actions `npm stage publish` and
+Trusted publishing → GitHub Actions): owner `piousp`, repository `pi-simple-agents`, workflow
+filename `publish.yml`, environment left empty, and the allowed actions `npm stage publish` and
 `npm dist-tag` (a direct `npm publish` is not allowed).
 Three consequences drive the process:
 
