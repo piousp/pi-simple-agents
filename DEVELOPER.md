@@ -2266,16 +2266,26 @@ The published tarball is limited by the `files` allowlist in `package.json`: `ex
 Publish procedure, in order:
 
 1. Bump `version` in `package.json` and `package-lock.json`, and add the matching
-   `CHANGELOG.md` entry.
+   `CHANGELOG.md` entry. The workflow reads that `## <version>` section as the release notes, so an
+   empty or missing section fails the run instead of publishing an empty release.
 2. Commit and push to `main`. The workflow file and the package it publishes must be on `main`
    before the dispatch, because the provenance attestation points at that commit.
 3. Run the `publish` workflow by hand on `main`. It installs with `npm ci`, runs `npm run typecheck`
    and `npm test`, then `npm stage publish` — a failing test or type error stops it before anything
    is staged.
-4. Approve the staged version on npmjs.com (`npm stage list` prints the stage id). Nothing is
+4. The same run tags the commit `v<version>` and publishes the GitHub release, with the CHANGELOG
+   section as the notes. Both writes use the checkout's `GITHUB_TOKEN`, which is why the job asks
+   for `contents: write`; the tag is authored by the Actions bot, so `git fetch --tags` is what
+   makes it visible locally. The step runs after the stage, so a failed stage leaves no tag and no
+   release behind, and it skips a tag or release that already exists.
+5. Approve the staged version on npmjs.com (`npm stage list` prints the stage id). Nothing is
    installable until then, and `latest` only moves on approval. Re-dispatching the same version
    before approving fails, because that version is already staged; `npm stage reject <stage-id>`
    clears it.
+
+Because the release is published right after the stage, it exists while the version is still
+awaiting npm approval. If the stage is rejected, delete the release and the tag before staging
+again: `gh release delete v<version> --yes` and `git push --delete origin v<version>`.
 
 Requirements npm enforces on the run: npm CLI 11.5.1 or later (Node 24 ships a compatible one),
 `id-token: write`, a GitHub-hosted runner, a public repository and a public package, and a
