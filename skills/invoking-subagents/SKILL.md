@@ -62,7 +62,10 @@ is by design.
 What each one does:
 
 - `status` and `list` are read-only, always allowed, and change nothing. Bare `status` picks the
-  single active job, or the newest settled one.
+  single active job, or the newest settled one. `list` also carries the jobs your subagents
+  launched, nested under the job that started each one. Those are listed, not commandable: an
+  action on one of their ids answers like an unknown id in this session does, so leave them to the
+  session that owns them.
 - `cancel` stops a running job. Files already written and commands already fired stay as they
   are.
 - `steer` injects into the run's live session after its current tool calls, so the agent reads it

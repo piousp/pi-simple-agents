@@ -2,6 +2,7 @@
 
 ## 1.7.0
 
+- New: the job listings (`subagent_job` `list`, `/subagents list` and the running-jobs widget) show a subagent's own jobs under the job that launched it, indented two spaces per level and out to three levels; what the cut hides is summed up as `… +N deeper jobs not shown`, and a list that carries any nested entry closes with `Indented jobs run in nested sub-sessions of your jobs, read-only from this session.` A nested job is listed, not commandable from the session above it, and job ids now come from one counter shared by the whole process.
 - New: `subagent_callback`, a tool every launch injects into the child session: the child asks the agent that launched it a question and waits for the answer as that tool call's result, inside the same run. Its `timeoutMs` (default 5 minutes) is its own bound, and the wait also ends on cancel, on abort, or on the job settling; a cancelled question is settled as cancelled, never left open.
 - Behavior change: `subagent_job` `steer` and `followUp` against a job with a pending question deliver the message to the child as that question's answer instead of injecting it into the live session or queueing it; the result reports the case as `answered`. With no question pending, both verbs behave exactly as before.
 - New: the launch grants `subagent_job` to the agents that can actually launch subagents (`subagent` listed in `tools` and not denied), with `disallowedTools: subagent_job` as the escape.

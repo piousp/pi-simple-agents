@@ -1,5 +1,6 @@
 import { createProgressTracker, initialTaskProgress, type ProgressTracker, type TaskProgress } from "./progress.ts";
 import { createTranscriptSink, type TranscriptSink, type TranscriptState } from "./transcript.ts";
+import { processJobTree } from "./job-tree.ts";
 import { toErrorMessage, WARN_PREFIX } from "./warn.ts";
 import type { AgentRunResult } from "./run.ts";
 
@@ -122,6 +123,11 @@ export interface JobRegistryDeps {
       can put the question in front of whoever answers it. */
   onQuestion?: (job: JobSnapshot, question: string) => void;
   maxRecent?: number;
+  /** Mints each job's id. Default: the process-wide counter of src/job-tree.ts,
+      which is what keeps ids unique when a child session, with a registry of
+      its own, also launches jobs. The tests inject it so their ids stay
+      deterministic instead of following the process. */
+  mintJobId?: () => string;
 }
 
 export type CancelResult =
@@ -185,9 +191,6 @@ export interface JobRegistry {
 }
 
 const MAX_RECENT_JOBS = 50;
-// "S" for "subagent job"; four digits so ids read as a stable-width label
-// (S1001, S1002, …) rather than a counter that looks like an array index.
-const FIRST_JOB_NUMBER = 1001;
 
 export function isSettled(state: JobState): state is Extract<JobState, { settledAt: number }> {
   return "settledAt" in state;
@@ -267,7 +270,6 @@ function warn(message: string): void {
 export function createJobRegistry(deps: JobRegistryDeps): JobRegistry {
   const maxRecent = deps.maxRecent ?? MAX_RECENT_JOBS;
   const jobs = new Map<string, JobRecord>();
-  let nextId = FIRST_JOB_NUMBER;
   let closed = false;
   let idleWaiters: Array<() => void> = [];
 
@@ -405,8 +407,9 @@ export function createJobRegistry(deps: JobRegistryDeps): JobRegistry {
   }
 
   function start(input: { runId: string; task: JobTask; run: JobRun; sessionFile?: string }): JobSnapshot {
-    const id = `S${nextId}`;
-    nextId += 1;
+    // "S" for "subagent job"; four digits so ids read as a stable-width label
+    // (S1001, S1002, …) rather than a counter that looks like an array index.
+    const id = deps.mintJobId?.() ?? processJobTree().mintJobId();
     const controller = new AbortController();
     // Append-only transcript of the run's raw session events (see
     // src/transcript.ts); append-only means feeding it never emits onChange,

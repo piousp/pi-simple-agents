@@ -32,6 +32,7 @@ import {
   NO_CONTINUABLE_RUNS_TEXT,
 } from "../../src/job-view.ts";
 import type { JobSnapshot, SettledJob } from "../../src/background-jobs.ts";
+import type { JobNode } from "../../src/job-tree.ts";
 import type { ProgressTheme } from "../../src/progress.ts";
 import type { AgentRunResult } from "../../src/run.ts";
 import { MAX_TIMEOUT_MS } from "../../src/run.ts";
@@ -167,6 +168,62 @@ test("buildJobListText: preserves the order of the given jobs array (caller deci
   const jobB: SettledJob = { ...runningJob({ id: "S1002" }), state: { status: "completed", settledAt: 3_000, result: sampleResult } };
   const text = buildJobListText([jobB, jobA], 5_000, theme);
   assert.ok(text.indexOf("S1002") < text.indexOf("S1001"));
+});
+
+test("buildJobListText: the read-only note closes the list only when a node belongs to another session", () => {
+  const own: SettledJob = { ...runningJob({ id: "S1001" }), state: { status: "completed", settledAt: 2_000, result: sampleResult } };
+  const foreign: JobNode = { ...own, id: "S1002", depth: 2, foreign: true };
+
+  const withForeign = buildJobListText([own, foreign], 5_000, theme);
+  assert.equal(
+    withForeign.split("\n").at(-1),
+    "Indented jobs run in nested sub-sessions of your jobs, read-only from this session.",
+  );
+
+  const withoutForeign = buildJobListText([own], 5_000, theme);
+  assert.equal(
+    withoutForeign,
+    ["S1001 completed \u00b7 1s", "  <accent>scout</accent> \u2014 success"].join("\n"),
+  );
+});
+
+test("buildJobListText: a job of a nested sub-session is indented two spaces per level and dimmed to the end of its block", () => {
+  const parent: SettledJob = { ...runningJob({ id: "S1001", startedAt: 1_000 }), state: { status: "completed", settledAt: 3_000, result: sampleResult } };
+  const child: JobNode = { ...parent, id: "S1002", startedAt: 2_000, depth: 2, foreign: true };
+  const grandchild: JobNode = { ...child, id: "S1003", depth: 3 };
+
+  const text = buildJobListText([parent, child, grandchild], 9_000, theme);
+
+  assert.equal(
+    text,
+    [
+      "S1001 completed \u00b7 2s",
+      "  <accent>scout</accent> \u2014 success",
+      "<dim>  S1002 completed \u00b7 1s\n    <accent>scout</accent> \u2014 success</dim>",
+      "<dim>    S1003 completed \u00b7 1s\n      <accent>scout</accent> \u2014 success</dim>",
+      "Indented jobs run in nested sub-sessions of your jobs, read-only from this session.",
+    ].join("\n"),
+  );
+});
+
+test("buildJobListText: a node that hides deeper jobs shows their count behind its block, dimmed and at its children's indent", () => {
+  const parent: SettledJob = { ...runningJob({ id: "S1001", startedAt: 1_000 }), state: { status: "completed", settledAt: 3_000, result: sampleResult } };
+  const child: JobNode = { ...parent, id: "S1002", startedAt: 2_000, depth: 2, foreign: true };
+  const grandchild: JobNode = { ...child, id: "S1003", depth: 3, deeper: 2 };
+
+  const text = buildJobListText([parent, child, grandchild], 9_000, theme);
+
+  assert.equal(
+    text,
+    [
+      "S1001 completed \u00b7 2s",
+      "  <accent>scout</accent> \u2014 success",
+      "<dim>  S1002 completed \u00b7 1s\n    <accent>scout</accent> \u2014 success</dim>",
+      "<dim>    S1003 completed \u00b7 1s\n      <accent>scout</accent> \u2014 success</dim>",
+      "<dim>      \u2026 +2 deeper jobs not shown</dim>",
+      "Indented jobs run in nested sub-sessions of your jobs, read-only from this session.",
+    ].join("\n"),
+  );
 });
 
 test("buildHelpText: every subcommand appears with its argument shape", () => {

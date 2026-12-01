@@ -6,6 +6,7 @@ import { isValidTimeoutMs } from "./run.ts";
 import { isValidMaxTurns } from "./overrides.ts";
 import { runIdDirName } from "./subagent-session.ts";
 import { isActive, type CancelResult, type InjectKind, type InjectResult, type JobCallbackPending, type JobSnapshot } from "./background-jobs.ts";
+import type { JobNode } from "./job-tree.ts";
 import {
   RECONCILED_RUN_STATUSES,
   type CacheWaste,
@@ -66,7 +67,7 @@ function waitingPrefix(pending: JobCallbackPending, now: number): string {
   return `${WAITING_FOR_ANSWER} (${formatElapsed(now - pending.askedAt)}):`;
 }
 
-function unfinishedTaskLine(job: JobSnapshot, now: number, theme: ProgressTheme): string | undefined {
+function unfinishedTaskLine(job: JobNode, now: number, theme: ProgressTheme): string | undefined {
   if (job.progress.done) return undefined;
 
   const cancelling = job.state.status === "cancelling";
@@ -85,17 +86,24 @@ function unfinishedTaskLine(job: JobSnapshot, now: number, theme: ProgressTheme)
   return `${marker} ${job.id} ${agent}${model} ${activity} ${preview}  ${elapsed}${suffix}`;
 }
 
+// One widget line per job, shifted and dimmed exactly like that node's block in
+// the list (a nested job's session is not this one's to command).
+function widgetLine(job: JobNode, now: number, theme: ProgressTheme): string | undefined {
+  const line = unfinishedTaskLine(job, now, theme);
+  return line === undefined ? undefined : jobNodeBlock(job, line, theme);
+}
+
 // Persistent-widget content: one line per still-running job, or `undefined`
 // when nothing is running (the caller clears the widget in that case instead
 // of showing an empty panel).
 export function buildJobsWidgetLines(
-  jobs: readonly JobSnapshot[],
+  jobs: readonly JobNode[],
   now: number,
   theme: ProgressTheme,
 ): string[] | undefined {
   const active = jobs.filter((j) => isActive(j.state));
   const lines = active
-    .map((job) => unfinishedTaskLine(job, now, theme))
+    .map((job) => widgetLine(job, now, theme))
     .filter((line): line is string => line !== undefined);
   if (lines.length === 0) return undefined;
   return [...lines, theme.fg("dim", "  /subagents \u00b7 /subagents peek|status|cancel <id> \u00b7 /subagents steer|followUp <id> <msg> \u00b7 clear")];
@@ -109,6 +117,10 @@ export function jobNotFoundText(id: string): string {
 // Shared empty-registry wording for the /subagents list view and the bare
 // /subagents peek fallback (nothing to open a window on).
 export const NO_JOBS_TEXT = "No background subagent jobs in this session.";
+
+// Shown only when the list carries a node from another session's tree; a list
+// of this session's own jobs gets no note.
+export const NESTED_JOBS_NOTE = "Indented jobs run in nested sub-sessions of your jobs, read-only from this session.";
 
 // One settled-task outcome line (agent — success|FAILED · usage), shared by
 // the list/status views and the peek window's frozen result line.
@@ -186,12 +198,41 @@ export function buildHelpText(): string {
   ].join("\n");
 }
 
+// Two spaces per level below this session's own jobs, which carry no depth and
+// therefore no indent.
+function nodeIndent(depth: number | undefined): string {
+  return "  ".repeat((depth ?? 1) - 1);
+}
+
+// One node's block: shifted to its level, and dimmed whole when the job belongs
+// to another session's tree (the read-only part of the list).
+function jobNodeBlock(node: JobNode, block: string, theme: ProgressTheme): string {
+  const indent = nodeIndent(node.depth);
+  const indented = block.split("\n").map((line) => indent + line).join("\n");
+  return node.foreign ? theme.fg("dim", indented) : indented;
+}
+
+// The jobs the list could not show under a node at the depth limit: one dim
+// line, at the indent those hidden children would have taken.
+function deeperLine(node: JobNode, theme: ProgressTheme): string | undefined {
+  const hidden = node.deeper ?? 0;
+  if (hidden === 0) return undefined;
+  return theme.fg("dim", `${nodeIndent((node.depth ?? 1) + 1)}\u2026 +${hidden} deeper jobs not shown`);
+}
+
 // Full status listing for the `/subagents list` command. Takes jobs in whatever
 // order the caller wants shown (the registry's `list()` is already
 // newest-first); this function does not re-sort.
-export function buildJobListText(jobs: readonly JobSnapshot[], now: number, theme: ProgressTheme): string {
+export function buildJobListText(jobs: readonly JobNode[], now: number, theme: ProgressTheme): string {
   if (jobs.length === 0) return NO_JOBS_TEXT;
-  return jobs.map((job) => buildJobListEntry(job, now, theme)).join("\n");
+  const blocks: string[] = [];
+  for (const job of jobs) {
+    blocks.push(jobNodeBlock(job, buildJobListEntry(job, now, theme), theme));
+    const deeper = deeperLine(job, theme);
+    if (deeper !== undefined) blocks.push(deeper);
+  }
+  if (jobs.some((job) => job.foreign)) blocks.push(NESTED_JOBS_NOTE);
+  return blocks.join("\n");
 }
 
 export type SubagentsCommand =

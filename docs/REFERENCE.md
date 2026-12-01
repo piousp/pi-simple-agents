@@ -92,11 +92,11 @@ The job keeps running in the background. When it settles, its result is delivere
 
 This means a subagent call never blocks the conversation: the model can keep working, and the user can keep typing, while one or more jobs run underneath. Running several agents at once means calling `subagent` once per task, in the same turn — each call gets its own independent job, and there is no overall limit on how many jobs run at once.
 
-Jobs are **in-memory only, per pi session**: nothing persists across a restart, and a nested subagent (one `subagent` call dispatching another) gets its own independent job set, invisible to the parent's. A session with no interactive UI (`pi -p`, `--mode json`, or a nested child session) still waits for its own background jobs to finish before the run settles — it just doesn't show the widget or `/subagents` below, since there's nothing to render them into.
+Jobs are **in-memory only, per pi session**: nothing persists across a restart. A nested subagent (one `subagent` call dispatching another) runs its own registry, and the two sessions share one job tree, so the child's jobs are listed under the job that started the child, out to three nesting levels, and leave that listing when the child session ends. The launcher reads them and nothing more: `status`, `cancel`, `steer`, `followUp` and `peek` on a nested id report the not-found wording this session already uses for an unknown id, and `retry`/`continue` find no matching settled run under this session's files. A session with no interactive UI (`pi -p`, `--mode json`, or a nested child session) still waits for its own background jobs to finish before the run settles — it just doesn't show the widget or `/subagents` below, since there's nothing to render them into.
 
 ### The `/subagents` command
 
-Bare `/subagents` (and `/subagents help`) prints the help text: every subcommand with its argument shape, plus the auto-resolution rules. `/subagents list` lists every running and recently-finished job in the current session (newest first): its id, status, elapsed time, the model it runs (`provider/modelId`) on its own line under the header, and per-task detail (live tool activity for a running job, success/failure and a usage footer for a finished one).
+Bare `/subagents` (and `/subagents help`) prints the help text: every subcommand with its argument shape, plus the auto-resolution rules. `/subagents list` lists every running and recently-finished job in the current session (newest first): its id, status, elapsed time, the model it runs (`provider/modelId`) on its own line under the header, and per-task detail (live tool activity for a running job, success/failure and a usage footer for a finished one). A job launched by a subagent of this session is listed under the job that started that subagent, indented two spaces per nesting level, and blocks from other sessions are dimmed in the TUI; a list built for the model carries the same indent with no markup. Three levels are shown, and what the cut leaves out is summarized under its last visible ancestor as `… +N deeper jobs not shown`, N counting every hidden job of that branch. When at least one nested job is listed, the list ends with `Indented jobs run in nested sub-sessions of your jobs, read-only from this session.`
 
 `/subagents status <id>` shows what one job is doing in more detail than the list. For a running job it reports: status, elapsed time, the model it runs, the current **activity** (see below), the most recent tool call with its arguments summary, the last 10 tool calls of the run (`… (+N earlier)` elides older ones), and the live usage footer (the list view only carries usage once a job settles). For a finished job it renders exactly the list view's entry (result or error plus the usage footer). An unknown id reports `No job with id "<id>" in this session.`, the same warning wording as `cancel`.
 
@@ -127,7 +127,7 @@ The model acts on jobs through a second tool, `subagent_job`, registered next to
 | action | effect |
 | --- | --- |
 | `status` | one job's activity, last tool calls, and usage. Bare: the single active job, or the newest settled one. |
-| `list` | every running and recently finished job, newest first. |
+| `list` | every running and recently finished job, newest first, plus the jobs this session's subagents launched, nested under the job that started each one. |
 | `cancel` | stop a running job. Half-done work stays as it is. |
 | `steer` | inject into a running job's live session, after its current tool calls. Needs `message`. |
 | `followUp` | queue a message for the end of the run; extends the run. Needs `message`. |
@@ -137,6 +137,8 @@ The model acts on jobs through a second tool, `subagent_job`, registered next to
 On a job waiting for an answer to its `subagent_callback` question, `steer` and `followUp` deliver the message as that answer — reported as `Answered job <id>'s pending question.` — and reach the live session only when no question is pending (see [Answering a question from a subagent](#answering-a-question-from-a-subagent)).
 
 `status` and `list` are read-only and unlimited. The other five are interventions, and the tool applies **no per-job limit**: any intervention on a run id is allowed on the model's own initiative, and a repeated one behaves exactly like the first. A failed guard (unknown id, settled job, no live session yet, ambiguous target) means nothing reached the job. `retry` and `continue` mint a fresh run id, so the relaunched job is a target in its own right. The only brake on a recovery loop is advisory, not enforced: when a second attempt fails the same way, the model should stop and report instead of relaunching again.
+
+A nested job is listed, never commandable from the session above it. The registry that session resolves against does not hold it, so `status`, `cancel`, `steer` and `followUp` answer `No job with id "<id>" in this session.`, and `retry`/`continue` find no run matching it on disk; the session that launched the job acts on it as usual. Each session lists its own subtree and nothing else: its jobs, the jobs those launched, and so on, out to three levels. It does not see a sibling's jobs, nor the job of its own parent. Ids come from one counter for the whole process, so a nested job is never `S1001` twice; the tree lives in memory like the jobs it lists, so a restart starts empty.
 
 Results are plain text with no theme markup, since they are read by the model. A malformed call (unknown `action`, missing or empty `message` on `steer`/`followUp`) is a tool error; every guard-chain outcome is a normal result.
 
@@ -179,6 +181,8 @@ While at least one job is running, a persistent panel appears below the editor: 
 ```
 
 The model ref is truncated to 32 cells, so the elapsed column at the end of the line always stays visible. A job whose model is unknown (SDK and embedded callers, contexts without a session model) shows no model segment at all rather than a placeholder.
+
+The panel follows the same nesting as `/subagents list`: while a subagent's own job is running, its line sits under its launcher's line, indented two spaces per level and dimmed, and it goes away with the nested job or with the session that published it. The read-only note the list ends with has no place here, since the widget carries nothing but running jobs.
 
 It disappears automatically once nothing is running. This is how you keep track of a job that outlives whatever else the conversation moves on to: the same thing `/subagents list` shows on demand, kept visible without asking.
 

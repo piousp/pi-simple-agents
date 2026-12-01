@@ -11,7 +11,7 @@ import type { JobSnapshot, SettledJob } from "../../src/background-jobs.ts";
 import { validateSubagentParams } from "../../src/validate.ts";
 import { buildSubagentCallText } from "../../src/render-call.ts";
 import { createProgressTracker } from "../../src/progress.ts";
-import { jobNotFoundText, NO_JOBS_TEXT } from "../../src/job-view.ts";
+import { jobNotFoundText, NO_JOBS_TEXT, NESTED_JOBS_NOTE } from "../../src/job-view.ts";
 import { SUBAGENT_JOB_TOOL_NAME } from "../../src/extension-binding.ts";
 import { SUBAGENT_JOB_DESCRIPTION } from "../../src/tool-description.ts";
 import { buildSubagentResultText } from "../../src/render-result.ts";
@@ -2037,6 +2037,161 @@ test("subagent tool: the call's own model override wins over the parent's ref in
   assert.equal((ack.details as { task: { model?: string } }).task.model, "zprov/zmodel");
 
   await waitUntil(() => pi.sentMessages.length > 0); // settle hygiene
+});
+
+// --- the job tree: a child session's jobs under their parent job ---
+
+// Two sessions of this extension in one process, arranged the way a subagent run
+// arranges them: both factories take their job ids from processJobTree(), so the
+// parent and the child of the same run share one tree.
+async function loadParentAndChild(
+  fixture: { paths: AgentRegistryPaths; cwd: string },
+  createSession: () => Promise<unknown>,
+) {
+  const parentPi = makeFakePi();
+  await extensionFactory(parentPi as unknown as ExtensionAPI, undefined, createSession as any, fixture.paths);
+  const childPi = makeFakePi();
+  await extensionFactory(childPi as unknown as ExtensionAPI, undefined, createSession as any, fixture.paths);
+  return { parentPi, childPi };
+}
+
+// The parent's job and, launched from the child session, the job that hangs
+// under it: the child's session file is the convention path the parent's launch
+// notes for it (<parent-without-ext>/<runId>/run-0/session.jsonl).
+async function launchNestedPair(
+  fixture: { cwd: string },
+  parentPi: ReturnType<typeof makeFakePi>,
+  childPi: ReturnType<typeof makeFakePi>,
+  dir: string,
+): Promise<{ childFile: string; parentJobId: string; childJobId: string }> {
+  const parentFile = path.join(dir, "session.jsonl");
+  const childFile = path.join(childSessionDir(parentFile, "call-tree-parent", 0)!, "session.jsonl");
+  const parentAck = await parentPi.tool.execute("call-tree-parent", { agent: "scout", task: "parent work" }, undefined, undefined, fakeExecuteCtx({ cwd: fixture.cwd, sessionFile: parentFile }));
+  const childAck = await childPi.tool.execute("call-tree-child", { agent: "scout", task: "child work" }, undefined, undefined, fakeExecuteCtx({ cwd: fixture.cwd, sessionFile: childFile }));
+  return {
+    childFile,
+    parentJobId: (parentAck.details as { jobId: string }).jobId,
+    childJobId: (childAck.details as { jobId: string }).jobId,
+  };
+}
+
+test("job tree: /subagents list shows the job a child session launched, indented under its parent's job", async (t) => {
+  const fixture = makeAgentFixture(t);
+  const { parentPi, childPi } = await loadParentAndChild(fixture, async () => ({ session: fakeAgentSession("done") as any }));
+  const { parentJobId, childJobId } = await launchNestedPair(fixture, parentPi, childPi, makeSessionDir(t));
+  // Both runs settle, so the child session has published a list naming its job.
+  await waitUntil(() => parentPi.sentMessages.length > 0 && childPi.sentMessages.length > 0);
+
+  const ctx = fakeCommandCtx();
+  await parentPi.commands.get("subagents")!.handler("list", ctx);
+  const message = ctx.notifications.at(-1)!.message;
+  const lines = message.split("\n");
+  const parentAt = lines.findIndex((line) => line.startsWith(`${parentJobId} `));
+  const childAt = lines.findIndex((line) => line.includes(childJobId));
+  assert.ok(parentAt >= 0, `the parent's own job is listed: ${message}`);
+  assert.ok(childAt > parentAt, `the child's job is listed under it: ${message}`);
+  // Two spaces of indent, dimmed whole: the child's session is not this one's to
+  // command, and the note at the end says so.
+  assert.match(lines[childAt], new RegExp(`^<dim>  ${childJobId} `));
+  assert.equal(lines.at(-1), NESTED_JOBS_NOTE);
+});
+
+test("job tree: subagent_job's list returns the same tree as plain text, markup-free", async (t) => {
+  const fixture = makeAgentFixture(t);
+  const { parentPi, childPi } = await loadParentAndChild(fixture, async () => ({ session: fakeAgentSession("done") as any }));
+  const { parentJobId, childJobId } = await launchNestedPair(fixture, parentPi, childPi, makeSessionDir(t));
+  await waitUntil(() => parentPi.sentMessages.length > 0 && childPi.sentMessages.length > 0);
+
+  const result = await parentPi.tools.get(SUBAGENT_JOB_TOOL_NAME)!.execute("tc-tree-list", { action: "list" }, undefined, undefined, fakeExecuteCtx({ cwd: fixture.cwd }));
+  const text = result.content[0].text as string;
+  const lines = text.split("\n");
+  // The model reads this one: no theme markup at all, the indent alone places
+  // the nested job.
+  assert.doesNotMatch(text, /<dim>|<accent>|<b>/);
+  const parentAt = lines.findIndex((line) => line.startsWith(`${parentJobId} `));
+  const childAt = lines.findIndex((line) => line.startsWith(`  ${childJobId} `));
+  assert.ok(parentAt >= 0, `the parent's own job is listed: ${text}`);
+  assert.ok(childAt > parentAt, `the child's job is listed under it, indented: ${text}`);
+  assert.equal(lines.at(-1), NESTED_JOBS_NOTE);
+});
+
+test("job tree: cancelling a child session's job from the root answers with the shared not-found wording", async (t) => {
+  const fixture = makeAgentFixture(t);
+  const { parentPi, childPi } = await loadParentAndChild(fixture, async () => ({ session: fakeAgentSession("done") as any }));
+  const { childJobId } = await launchNestedPair(fixture, parentPi, childPi, makeSessionDir(t));
+  await waitUntil(() => parentPi.sentMessages.length > 0 && childPi.sentMessages.length > 0);
+
+  const result = await parentPi.tools.get(SUBAGENT_JOB_TOOL_NAME)!.execute("tc-tree-cancel", { action: "cancel", id: childJobId }, undefined, undefined, fakeExecuteCtx({ cwd: fixture.cwd }));
+
+  assert.equal(result.content[0].text, jobNotFoundText(childJobId));
+  const ctx = fakeCommandCtx();
+  await parentPi.commands.get("subagents")!.handler("list", ctx);
+  assert.match(ctx.notifications.at(-1)!.message, new RegExp(`  ${childJobId} `));
+});
+
+test("job tree: the root's job and the child's job take distinct ids from one process counter", async (t) => {
+  const fixture = makeAgentFixture(t);
+  const { parentPi, childPi } = await loadParentAndChild(fixture, async () => ({ session: fakeAgentSession("done") as any }));
+  const { parentJobId, childJobId } = await launchNestedPair(fixture, parentPi, childPi, makeSessionDir(t));
+
+  assert.match(parentJobId, /^S\d+$/);
+  assert.match(childJobId, /^S\d+$/);
+  assert.notEqual(parentJobId, childJobId);
+  await waitUntil(() => parentPi.sentMessages.length > 0 && childPi.sentMessages.length > 0);
+});
+
+test("job tree: the child session's shutdown drops its branch and leaves the root's own entry", async (t) => {
+  const fixture = makeAgentFixture(t);
+  const { parentPi, childPi } = await loadParentAndChild(fixture, async () => ({ session: fakeAgentSession("done") as any }));
+  const { parentJobId, childJobId } = await launchNestedPair(fixture, parentPi, childPi, makeSessionDir(t));
+  await waitUntil(() => parentPi.sentMessages.length > 0 && childPi.sentMessages.length > 0);
+
+  const before = fakeCommandCtx();
+  await parentPi.commands.get("subagents")!.handler("list", before);
+  assert.ok(before.notifications.at(-1)!.message.includes(childJobId), "the branch is listed while the child session lives");
+
+  await childPi.handlers.get("session_shutdown")!({ type: "session_shutdown" }, fakeCommandCtx());
+
+  const ctx = fakeCommandCtx();
+  await parentPi.commands.get("subagents")!.handler("list", ctx);
+  const message = ctx.notifications.at(-1)!.message;
+  assert.ok(message.split("\n").some((line) => line.startsWith(`${parentJobId} `)), message);
+  assert.equal(message.includes(childJobId), false, `the released branch is gone: ${message}`);
+});
+
+test("job tree: a change in the child session's registry repaints the root's widget with the nested line", async (t) => {
+  const fixture = makeAgentFixture(t);
+  const parentFile = path.join(makeSessionDir(t), "session.jsonl");
+  const childFile = path.join(childSessionDir(parentFile, "call-tree-parent", 0)!, "session.jsonl");
+
+  // One hanging session per side, kept apart: the event driven below belongs to
+  // the child's run only.
+  let parentRun!: ReturnType<typeof hangingStreamingSession>;
+  let childRun!: ReturnType<typeof hangingStreamingSession>;
+  const parentPi = makeFakePi();
+  await extensionFactory(parentPi as unknown as ExtensionAPI, undefined, async () => ({ session: (parentRun = hangingStreamingSession()).session } as any), fixture.paths);
+  const childPi = makeFakePi();
+  await extensionFactory(childPi as unknown as ExtensionAPI, undefined, async () => ({ session: (childRun = hangingStreamingSession()).session } as any), fixture.paths);
+
+  const widgetLines: Array<string[] | undefined> = [];
+  const parentCtx = fakeExecuteCtx({ cwd: fixture.cwd, sessionFile: parentFile });
+  (parentCtx.ui as any).setWidget = (_key: string, lines: string[] | undefined) => widgetLines.push(lines);
+
+  const parentAck = await parentPi.tool.execute("call-tree-parent", { agent: "scout", task: "parent work" }, undefined, undefined, parentCtx);
+  const childAck = await childPi.tool.execute("call-tree-child", { agent: "scout", task: "child work" }, undefined, undefined, fakeExecuteCtx({ cwd: fixture.cwd, sessionFile: childFile }));
+  const parentJobId = (parentAck.details as { jobId: string }).jobId;
+  const childJobId = (childAck.details as { jobId: string }).jobId;
+  await waitUntil(() => (parentRun?.listeners.length ?? 0) > 0 && (childRun?.listeners.length ?? 0) > 0);
+
+  childRun.emit([{ type: "tool_execution_start", toolCallId: "t1", toolName: "read", args: { path: "a.ts" } }]);
+
+  const nested = widgetLines.at(-1)?.find((line) => line.includes(childJobId));
+  assert.ok(nested !== undefined, `the child's job reached the root's widget: ${JSON.stringify(widgetLines.at(-1))}`);
+  assert.match(nested, /^<dim> {2}/);
+  assert.match(nested, /<dim>read<\/dim>/);
+
+  await settleRunningJob(childPi, childJobId);
+  await settleRunningJob(parentPi, parentJobId);
 });
 
 // --- the job's expected child session file (JobSnapshot.sessionFile) ---

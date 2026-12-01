@@ -12,6 +12,7 @@ import {
   type SettledJob,
 } from "../../src/background-jobs.ts";
 import type { AgentRunResult } from "../../src/run.ts";
+import { createJobTreeHub } from "../../src/job-tree.ts";
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 
 function asEvent(value: unknown): AgentSessionEvent {
@@ -56,6 +57,10 @@ function harness(maxRecent?: number): Harness {
     onSettled: (job) => settled.push(job),
     onChange: (jobs) => changes.push(jobs),
     maxRecent,
+    // One hub per harness: the default minter counts for the whole process, so
+    // a registry built here would mint ids that depend on what the other tests
+    // already launched.
+    mintJobId: createJobTreeHub().mintJobId,
   });
   return { registry, settled, changes, clock };
 }
@@ -71,6 +76,27 @@ test("start: returns a running snapshot with a sequential id and copied tasks", 
 
   const job2 = registry.start({ runId: "r2", task, run: () => new Promise(() => {}) });
   assert.equal(job2.id, "S1002");
+});
+
+// Two registries of one process are what a parent session and its subagent
+// session hold, so one id space has to cover both: a per-registry counter
+// hands the same id to two different jobs.
+test("start: two registries of the same process never mint the same id", () => {
+  // No mintJobId on purpose: the default is the process-wide counter, and how
+  // far it has already counted is not something this test can know, so only
+  // "well-formed and distinct" is asserted.
+  const deps = { now: () => 1_000, onSettled: () => {}, onChange: () => {} };
+  const first = createJobRegistry(deps);
+  const second = createJobRegistry(deps);
+  const jobA = first.start({ runId: "r1", task: { agent: "scout", task: "x" }, run: () => new Promise(() => {}) });
+  const jobB = second.start({ runId: "r2", task: { agent: "scout", task: "y" }, run: () => new Promise(() => {}) });
+
+  assert.match(jobA.id, /^S\d+$/);
+  assert.match(jobB.id, /^S\d+$/);
+  assert.notEqual(jobA.id, jobB.id);
+
+  first.shutdown();
+  second.shutdown();
 });
 
 test("start: a launch's session file reaches the snapshot, and an absent one leaves no property behind", () => {

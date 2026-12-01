@@ -9,7 +9,7 @@ import { MAX_TIMEOUT_MS, type RunAgentViaSdkOptions } from "../src/run.ts";
 import { SUBAGENT_TOOL_NAME, SUBAGENT_JOB_TOOL_NAME } from "../src/extension-binding.ts";
 import { errorToolResult } from "../src/format-results.ts";
 import { createRenderSubagentCall, renderSubagentResult, renderSubagentResultMessage, createRenderSubagentQuestionMessage, type GetAgents } from "../src/render-extensions.ts";
-import { runSingleTask } from "../src/task-runner.ts";
+import { runSingleTask, RUN_INDEX } from "../src/task-runner.ts";
 import { validateSubagentParams, resolveAgent, invocationOverrideOf, applyInvocationOverride } from "../src/validate.ts";
 import type { SubagentParams as ValidatedSubagentParams, ValidationResult } from "../src/validate.ts";
 import { buildSubagentToolResult, buildSubagentAckResult, buildJobCompletionMessage, buildChildQuestionMessage, SUBAGENT_RESULT_MESSAGE_TYPE, SUBAGENT_QUESTION_MESSAGE_TYPE, type SubagentJobMessageDetails } from "../src/job-messages.ts";
@@ -17,7 +17,8 @@ import { createJobRegistry, createSettleBarrier, isActive, type JobSnapshot, typ
 import { createJobWidget } from "../src/job-widget.ts";
 import { buildJobListText, buildJobStatusText, buildSubagentSessionText, buildSubagentStatusText, buildHelpText, parseSubagentsCommand, describeCancelResult, describeInjectResult, describeClearResult, jobNotFoundText, NO_JOBS_TEXT, resolveAutoTarget, resolveActiveTarget, ambiguousJobsText, buildRelaunchCandidatesText, buildRelaunchResultText, resolveRelaunchTarget, relaunchNotFoundText, notContinuableText, consumedOrphanText, noTaskText, agentNameNotOnDiskText, isConsumedOrphan, outOfRangeRelaunchFields, NO_RETRYABLE_RUNS_TEXT, NO_CONTINUABLE_RUNS_TEXT, type SubagentStatusAccumulator, type RelaunchKind } from "../src/job-view.ts";
 import { addUsageToTotals, buildSubagentSessionReport, buildRelaunchCandidates, type ReconcileFs, type SessionEntry, type SubagentRelaunchCandidate } from "../src/session-reconcile.ts";
-import { expectedChildSessionFile, runIdDirName } from "../src/subagent-session.ts";
+import { childSessionDir, expectedChildSessionFile, runIdDirName } from "../src/subagent-session.ts";
+import { flattenJobTree, processJobTree, type JobNode } from "../src/job-tree.ts";
 import type { AgentConfig } from "../src/agents.ts";
 import { createPeekManager } from "../src/peek-window.ts";
 import { createFileSessionHistory, resolveSessionHistoryFile, type SessionHistory } from "../src/session-history.ts";
@@ -406,6 +407,37 @@ export default async function (
     cancel: (handle) => clearTimeout(handle as NodeJS.Timeout),
   });
 
+  // The process-wide job tree this session takes part in: the notes it writes
+  // for the jobs it launches, and the views its child sessions publish under
+  // them. processJobTree(), not a module-level hub: a parent session and its
+  // subagent sessions each load their own copy of this module.
+  const treeHub = processJobTree();
+  const treeSession = treeHub.openSession();
+
+  // What this session shows, in order: its own jobs, then every nested job the
+  // child sessions published under them.
+  function listedJobs(own: readonly JobSnapshot[]): readonly JobNode[] {
+    treeSession.sweepNotes(new Set(own.map((job) => job.id)));
+    return flattenJobTree(own, treeSession.links());
+  }
+
+  // The child half of the handshake: this session claims the directory its
+  // parent noted for it and publishes what it has, once — a repeat call
+  // neither re-attaches nor re-publishes.
+  let treeAttached = false;
+  function ensureTreeAttached(ctx: { sessionManager?: { getSessionFile(): string | undefined } }): void {
+    if (treeAttached) return;
+    // No session manager: a test fake or an SDK context with no session to
+    // place in the tree.
+    const sessionFile = ctx.sessionManager?.getSessionFile();
+    if (sessionFile === undefined) return;
+    treeAttached = treeSession.attach(path.dirname(sessionFile));
+    if (!treeAttached) return;
+    // At once: a child job that starts and settles with no event in between
+    // would otherwise reach the parent only at the next change it publishes.
+    treeSession.publish(jobs.list());
+  }
+
   // Running total of the session's subagent spend for the footer status
   // line — scoped to the factory closure like `jobs`/`uiRef`, never
   // module-level. Every settle counts one run (errored ones settle at zero
@@ -428,7 +460,10 @@ export default async function (
       addUsageToTotals(statusAcc, usage);
       uiRef?.ui?.setStatus(STATUS_KEY, buildSubagentStatusText(statusAcc));
     },
-    onChange: (list) => widget.refresh(list),
+    onChange: (list) => {
+      widget.refresh(listedJobs(list));
+      treeSession.publish(list);
+    },
     // Fired synchronously when a child opens a question: the message wakes the
     // coordinator's turn so it can answer with subagent_job steer, instead of
     // the child blocking until its own timeout goes by.
@@ -436,6 +471,11 @@ export default async function (
   });
   const activeRunAgents = () =>
     new Map(jobs.list().filter((j) => isActive(j.state)).map((j) => [j.runId, j.task.agent] as const));
+
+  // A child session publishing its own jobs runs its own onChange, not this
+  // one, so the hub is what tells this session to repaint the tree under its
+  // jobs. The widget's dedupe absorbs the notifications it already applied.
+  const unsubscribeTree = treeHub.subscribe(() => widget.refresh(listedJobs(jobs.list())));
 
   // In-memory per-session bookkeeping for /subagents retry|continue:
   // - consumedOrphanSegments: dir segments of orphaned children already
@@ -487,7 +527,7 @@ export default async function (
     if (!modelRuntimeResult.ok) {
       throw new Error(`failed to initialize model runtime: ${modelRuntimeResult.error}`);
     }
-    return jobs.start({
+    const job = jobs.start({
       runId: input.runId,
       task: jobTaskOf(input.agent, input.params, input.parentModel),
       // Where this run's child session is expected to persist, derived from the
@@ -533,6 +573,11 @@ export default async function (
           createSession: createSessionOverride,
         }),
     });
+    // The directory this run's child session claims when it starts: the whole
+    // handshake between the two sessions is this note plus the child's attach.
+    const childDir = childSessionDir(input.callerSessionFile, input.runId, RUN_INDEX);
+    if (childDir !== undefined) treeSession.noteChild(job.id, childDir);
+    return job;
   }
 
   // The shared guard chain behind both relaunch verbs: runtime + persisted-
@@ -667,7 +712,7 @@ export default async function (
     ctx: JobActionContext,
   ): Promise<JobActionText> {
     if (action === "list") {
-      return { text: buildJobListText(jobs.list(), Date.now(), ctx.theme), level: "info" };
+      return { text: buildJobListText(listedJobs(jobs.list()), Date.now(), ctx.theme), level: "info" };
     }
     if (action === "status") {
       let job: JobSnapshot;
@@ -754,6 +799,7 @@ export default async function (
       renderResult: renderSubagentResult,
       execute: async (toolCallId, rawParams, _signal, _onUpdate, ctx) => {
         captureUi(ctx);
+        ensureTreeAttached(ctx);
         if (!modelRuntimeResult.ok) {
           return errorToolResult(`failed to initialize model runtime: ${modelRuntimeResult.error}`);
         }
@@ -822,6 +868,7 @@ export default async function (
     description: SUBAGENT_JOB_DESCRIPTION,
     parameters: SubagentJobParams,
     execute: async (_toolCallId, rawParams, _signal, _onUpdate, ctx) => {
+      ensureTreeAttached(ctx);
       const parsedParams = validateJobParams(rawParams);
       if (!parsedParams.ok) {
         return errorToolResult(parsedParams.error);
@@ -851,9 +898,10 @@ export default async function (
   );
 
   pi.registerCommand("subagents", {
-    description: "Background subagent jobs; /subagents peek|status|cancel|retry|continue [id], /subagents steer|followUp <id> <message>, /subagents list|clear|session, bare /subagents for help",
+    description: "Background subagent jobs; /subagents peek|status|cancel|retry|continue [id], /subagents steer|followUp <id> <message>, /subagents list|clear|session, bare /subagents for help; list also shows a subagent's own jobs, nested and read-only",
     handler: async (args, ctx) => {
       captureUi(ctx);
+      ensureTreeAttached(ctx);
       const command = parseSubagentsCommand(args);
       if (command.kind === "help") {
         ctx.ui.notify(buildHelpText(), "info");
@@ -952,5 +1000,9 @@ export default async function (
     jobs.shutdown();
     widget.dispose();
     peekManager.close();
+    // Last, so the branch this session published stops being part of its
+    // parent's list the moment the session is gone.
+    unsubscribeTree();
+    treeSession.release();
   });
 }
