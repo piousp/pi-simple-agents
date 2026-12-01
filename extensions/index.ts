@@ -7,7 +7,8 @@ import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { createAgentRegistry, type AgentRegistryPaths } from "../src/agent-registry.ts";
 import { MAX_TIMEOUT_MS, type RunAgentViaSdkOptions } from "../src/run.ts";
 import { SUBAGENT_TOOL_NAME, SUBAGENT_JOB_TOOL_NAME } from "../src/extension-binding.ts";
-import { createRenderSubagentCall, renderSubagentResult, renderSubagentResultMessage, renderSubagentQuestionMessage, type GetAgents } from "../src/render-extensions.ts";
+import { errorToolResult } from "../src/format-results.ts";
+import { createRenderSubagentCall, renderSubagentResult, renderSubagentResultMessage, createRenderSubagentQuestionMessage, type GetAgents } from "../src/render-extensions.ts";
 import { runSingleTask } from "../src/task-runner.ts";
 import { validateSubagentParams, resolveAgent, invocationOverrideOf, applyInvocationOverride } from "../src/validate.ts";
 import type { SubagentParams as ValidatedSubagentParams, ValidationResult } from "../src/validate.ts";
@@ -33,14 +34,6 @@ const STATUS_KEY = "pi-simple-agents:subagents";
 // seam (see the default export below) and never read these.
 const AGENTS_DIR = path.join(os.homedir(), ".pi/agent/agents");
 const USER_SETTINGS_PATH = path.join(os.homedir(), ".pi", "agent", "settings.json");
-
-function errorResult(error: string) {
-  return {
-    content: [{ type: "text" as const, text: error }],
-    details: { error },
-    isError: true,
-  };
-}
 
 /** "provider/modelId" ref of the invoking context's current model, or undefined
     when the context has none (SDK consumers, non-model sessions, test fakes) —
@@ -762,12 +755,12 @@ export default async function (
       execute: async (toolCallId, rawParams, _signal, _onUpdate, ctx) => {
         captureUi(ctx);
         if (!modelRuntimeResult.ok) {
-          return errorResult(`failed to initialize model runtime: ${modelRuntimeResult.error}`);
+          return errorToolResult(`failed to initialize model runtime: ${modelRuntimeResult.error}`);
         }
 
         const parsedParams = validateSubagentParams(rawParams);
         if (!parsedParams.ok) {
-          return errorResult(parsedParams.error);
+          return errorToolResult(parsedParams.error);
         }
         const params = parsedParams.value;
 
@@ -779,7 +772,7 @@ export default async function (
         });
         const resolved = resolveAgent(params.agent, availableAgents);
         if (!resolved.ok) {
-          return errorResult(resolved.error);
+          return errorToolResult(resolved.error);
         }
 
         const callerSessionFile = ctx.sessionManager.getSessionFile();
@@ -831,7 +824,7 @@ export default async function (
     execute: async (_toolCallId, rawParams, _signal, _onUpdate, ctx) => {
       const parsedParams = validateJobParams(rawParams);
       if (!parsedParams.ok) {
-        return errorResult(parsedParams.error);
+        return errorToolResult(parsedParams.error);
       }
       const { action, id, message } = parsedParams.value;
       // Guard-chain outcomes are normal results (what happened to the job);
@@ -849,8 +842,13 @@ export default async function (
   pi.registerMessageRenderer(SUBAGENT_RESULT_MESSAGE_TYPE, renderSubagentResultMessage);
   // The question message is its own custom type, so it needs its own renderer:
   // an unregistered type falls back to the host's generic rendering, which
-  // would drop the title and the answer hint.
-  pi.registerMessageRenderer(SUBAGENT_QUESTION_MESSAGE_TYPE, renderSubagentQuestionMessage);
+  // would drop the title and the answer hint. It reads the live registry through
+  // this closure's `jobs`, never the persisted message, so the block's
+  // background follows the question as it settles.
+  pi.registerMessageRenderer(
+    SUBAGENT_QUESTION_MESSAGE_TYPE,
+    createRenderSubagentQuestionMessage((id) => jobs.get(id)),
+  );
 
   pi.registerCommand("subagents", {
     description: "Background subagent jobs; /subagents peek|status|cancel|retry|continue [id], /subagents steer|followUp <id> <message>, /subagents list|clear|session, bare /subagents for help",

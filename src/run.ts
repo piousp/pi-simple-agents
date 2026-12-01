@@ -162,6 +162,12 @@ export interface RunAgentViaSdkOptions {
    * resolveChildTools grants this child (callback, job tool). Merged into an
    * allowlist when the agent has one; never turned into one by itself. */
   extraToolNames?: readonly string[];
+  /** Names to withdraw on top of the agent's own denylist — the extras
+   * resolveChildTools withheld (the job tool for a child that may not spawn).
+   * Merged into excludeTools, the option the SDK applies last: without it a
+   * withhold is only a decision, because the extension registers the job tool
+   * for every child no matter what its `tools:` list says. */
+  excludedToolNames?: readonly string[];
   signal?: AbortSignal;
   onProgressEvent?: (event: SubagentProgressEvent) => void;
   /** Raw (untranslated) AgentSessionEvent tap, invoked before usage/progress
@@ -397,6 +403,46 @@ export async function runWithTimeoutAndAbort(
   }
 }
 
+/** An entry `+name`/`-name` adjusts the session's default tool selection
+    instead of naming a tool, so a list holding one is a modifier list, not an
+    allowlist (see CreateAgentSessionOptions["tools"] in the SDK). */
+function hasToolModifiers(entries: readonly string[]): boolean {
+  return entries.some((entry) => entry.startsWith("+") || entry.startsWith("-"));
+}
+
+/** The `tools` value handed to createSession. The extras are appended so an
+    injected tool is also enabled for the model; the agent's own entries keep
+    their order and patterns. A modifier list cannot take plain names without
+    making the session creation throw, so it travels verbatim and the injected
+    tools stay with the default activation. */
+function resolveSessionTools(
+  agent: AgentConfig,
+  extraToolNames: readonly string[] | undefined,
+): string[] | undefined {
+  if (agent.tools === undefined) return undefined;
+  if (hasToolModifiers(agent.tools)) {
+    console.warn(
+      `${WARN_PREFIX}agent "${agent.name}" lists its tools with SDK modifiers (+name/-name); ` +
+        `the injected tools stay out of its tool list and rely on default activation instead`,
+    );
+    return agent.tools;
+  }
+  return [...new Set([...agent.tools, ...(extraToolNames ?? [])])];
+}
+
+/** The `excludeTools` value handed to createSession: the agent's own denylist
+    followed by the names this run withholds, both under one `Set` so a name
+    carried twice reaches the SDK once. An empty result stays undefined — the
+    shape every agent without a denylist had before, since the option's own
+    "exclude nothing" form is not the same value. */
+function resolveExcludeTools(
+  agent: AgentConfig,
+  excludedToolNames: readonly string[] | undefined,
+): string[] | undefined {
+  const merged = [...new Set([...(agent.disallowedTools ?? []), ...(excludedToolNames ?? [])])];
+  return merged.length > 0 ? merged : undefined;
+}
+
 export function runAgentViaSdk(
   agent: AgentConfig,
   task: string,
@@ -446,14 +492,13 @@ export function runAgentViaSdk(
           modelRuntime: options.modelRuntime,
           model,
           thinkingLevel,
-          // Extras are appended so an injected tool is also enabled for the
-          // model; the agent's own entries keep their order and patterns. The
-          // denylist rides separately (excludeTools) because the SDK applies it
-          // last — that ordering is what lets `disallowedTools:
-          // subagent_callback` take back a tool granted here.
-          tools: agent.tools === undefined ? undefined : [...new Set([...agent.tools, ...(options.extraToolNames ?? [])])],
+          // The denylist rides separately (excludeTools) because the SDK
+          // applies it last — that ordering is what lets `disallowedTools:
+          // subagent_callback` take back a tool granted here, and what lets a
+          // withheld subagent_job reach a child that declared no `tools:` list.
+          tools: resolveSessionTools(agent, options.extraToolNames),
           customTools: options.customTools,
-          excludeTools: agent.disallowedTools,
+          excludeTools: resolveExcludeTools(agent, options.excludedToolNames),
           resourceLoader: options.resourceLoader,
           sessionManager: options.sessionManager,
         });

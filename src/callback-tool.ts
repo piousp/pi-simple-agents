@@ -1,43 +1,17 @@
 import { Type } from "typebox";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import type { AgentConfig } from "./agents.ts";
 import type { CallbackChannel } from "./background-jobs.ts";
-import { matchesToolEntries, SUBAGENT_JOB_TOOL_NAME, SUBAGENT_TOOL_NAME } from "./extension-binding.ts";
+import { SUBAGENT_CALLBACK_TOOL_NAME } from "./extension-binding.ts";
+import { errorToolResult } from "./format-results.ts";
 import { awaitAtMost, MAX_TIMEOUT_MS } from "./run.ts";
 import { toErrorMessage } from "./warn.ts";
 
-export const SUBAGENT_CALLBACK_TOOL_NAME = "subagent_callback";
+export { SUBAGENT_CALLBACK_TOOL_NAME };
 
 export const CALLBACK_DEFAULT_TIMEOUT_MS = 300_000;
 
-export interface ChildToolExtras {
-  readonly injectCallback: boolean;
-  readonly grantJobTool: boolean;
-  readonly extraToolNames: readonly string[];
-}
-
-export function resolveChildTools(agent: AgentConfig, disallowChildCallback: boolean): ChildToolExtras {
-  const denied = (name: string): boolean =>
-    agent.disallowedTools !== undefined && matchesToolEntries(agent.disallowedTools, name);
-
-  const available = (name: string): boolean =>
-    (agent.tools === undefined || matchesToolEntries(agent.tools, name)) && !denied(name);
-
-  const injectCallback = !disallowChildCallback && !denied(SUBAGENT_CALLBACK_TOOL_NAME);
-  const grantJobTool = available(SUBAGENT_TOOL_NAME) && !denied(SUBAGENT_JOB_TOOL_NAME);
-  const extraToolNames = [
-    ...(injectCallback ? [SUBAGENT_CALLBACK_TOOL_NAME] : []),
-    ...(grantJobTool ? [SUBAGENT_JOB_TOOL_NAME] : []),
-  ];
-  return { injectCallback, grantJobTool, extraToolNames };
-}
-
 function answerResult(answer: string) {
   return { content: [{ type: "text" as const, text: answer }], details: {} };
-}
-
-function errorResult(error: string) {
-  return { content: [{ type: "text" as const, text: error }], details: { error }, isError: true };
 }
 
 function invalidParams(question: unknown, timeoutMs: unknown): string | undefined {
@@ -78,11 +52,11 @@ export function createSubagentCallbackTool(channel: CallbackChannel): ToolDefini
     execute: async (_toolCallId, params, signal) => {
       const { question, timeoutMs: requested } = params as { question: string; timeoutMs?: number };
       const invalid = invalidParams(question, requested);
-      if (invalid !== undefined) return errorResult(invalid);
+      if (invalid !== undefined) return errorToolResult(invalid);
       const timeoutMs = requested ?? CALLBACK_DEFAULT_TIMEOUT_MS;
       const ask = channel.ask(question);
       if (!ask.ok) {
-        return errorResult(
+        return errorToolResult(
           "a question from this run is already waiting for an answer; another one cannot be opened until it is answered or expires.",
         );
       }
@@ -93,16 +67,16 @@ export function createSubagentCallbackTool(channel: CallbackChannel): ToolDefini
         // discriminate by testing the settled member positively.
         if (wait.outcome !== "settled") {
           if (wait.outcome === "timeout") {
-            return errorResult(`no answer within ${timeoutMs}ms; the question was withdrawn — decide on your own.`);
+            return errorToolResult(`no answer within ${timeoutMs}ms; the question was withdrawn — decide on your own.`);
           }
           if (wait.outcome === "aborted") {
-            return errorResult("the wait was aborted before an answer arrived; decide on your own.");
+            return errorToolResult("the wait was aborted before an answer arrived; decide on your own.");
           }
-          return errorResult(`the wait failed: ${toErrorMessage(wait.error)}`);
+          return errorToolResult(`the wait failed: ${toErrorMessage(wait.error)}`);
         }
         const settlement = wait.value;
         if (settlement.status === "answered") return answerResult(settlement.answer);
-        return errorResult("the run was cancelled while waiting for an answer");
+        return errorToolResult("the run was cancelled while waiting for an answer");
       } finally {
         ask.close();
       }

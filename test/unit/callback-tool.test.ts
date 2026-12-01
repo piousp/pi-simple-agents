@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import type { AgentToolResult, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import type { AgentConfig } from "../../src/agents.ts";
 import type { CallbackChannel, CallbackSettlement } from "../../src/background-jobs.ts";
-import { CALLBACK_DEFAULT_TIMEOUT_MS, createSubagentCallbackTool, resolveChildTools } from "../../src/callback-tool.ts";
+import { CALLBACK_DEFAULT_TIMEOUT_MS, createSubagentCallbackTool } from "../../src/callback-tool.ts";
+import { resolveChildTools } from "../../src/extension-binding.ts";
 
 // The tool never reads its context, so an empty stand-in is enough and keeps
 // these tests free of the SDK's session plumbing.
@@ -273,6 +274,21 @@ test("resolveChildTools: the extra tool list carries only what the flags grant",
   const extras = resolveChildTools(agentWith({ tools: ["subagent"], disallowedTools: ["subagent_callback"] }), false);
 
   assert.deepEqual(extras.extraToolNames, ["subagent_job"]);
+});
+
+// A withheld grant is only a decision; what actually takes the tool away from the
+// child is a name handed to its session. With no `tools:` list the child sees
+// every tool the extension registers, so subagent_job has to be named as excluded
+// for the deny to have any effect — and where the child may spawn, nothing is
+// excluded and the session keeps the shape it always had.
+test("resolveChildTools: the excluded names carry exactly the job tool the child was not granted", () => {
+  const mayNotSpawn = resolveChildTools(agentWith({ disallowedTools: ["subagent"] }), false);
+  assert.equal(mayNotSpawn.grantJobTool, false);
+  assert.deepEqual(mayNotSpawn.excludeToolNames, ["subagent_job"]);
+
+  const maySpawn = resolveChildTools(agentWith({}), false);
+  assert.equal(maySpawn.grantJobTool, true);
+  assert.deepEqual(maySpawn.excludeToolNames, []);
 });
 
 // The other half of the validation contract, and the half a model actually hits:

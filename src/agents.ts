@@ -339,7 +339,7 @@ async function readSettingsFile(settingsPath: string): Promise<SubagentSettings>
       console.warn(
         `${WARN_PREFIX}"agentOverrides" in ${settingsPath} is not an object; ignoring it`,
       );
-      return { agentOverrides: {}, disallowChildCallback: false };
+      return { agentOverrides: {}, disallowChildCallback };
     }
     // Each entry is validated (typed, whitelisted) here at load, so the
     // merged partials are always well-typed before they reach AgentConfig.

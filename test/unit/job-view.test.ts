@@ -1233,7 +1233,7 @@ test("buildJobListText/buildJobStatusText: a pending question shows the wait and
   const status = buildJobStatusText(pending, 61_000, theme);
   assert.ok(status.includes(`waiting for answer (1m 00s): ${longQuestion}`), status);
   assert.ok(
-    status.split("\n").some((line) => line.includes("subagent_job") && line.includes("steer") && line.includes("S1003")),
+    status.split("\n").includes('  Answer with the subagent_job tool \u2014 action "steer" (or "followUp") and id S1003.'),
     status,
   );
 
@@ -1257,6 +1257,19 @@ test("buildJobListText/buildJobStatusText: a pending question shows the wait and
   const silent = runningJob();
   assert.doesNotMatch(buildJobListText([silent], 61_000, theme), /waiting for answer/);
   assert.doesNotMatch(buildJobStatusText(silent, 61_000, theme), /waiting for answer/);
+});
+
+// T40: the answer line is one text, shared with the question message, and it
+// names both actions because either one reaches the open question — a steer
+// interrupts the live turn, a followUp queues behind it.
+test("buildJobStatusText: a pending question's answer line names both actions and the job id", () => {
+  const pending = runningJob({ callback: { asked: 1, answered: 0, pending: { question: "may I deploy now?", askedAt: 1_000 } } });
+
+  const lines = buildJobStatusText(pending, 61_000, theme).split("\n");
+  assert.ok(
+    lines.includes('  Answer with the subagent_job tool \u2014 action "steer" (or "followUp") and id S1003.'),
+    lines.join("\n"),
+  );
 });
 
 // T39: the widget holds one line per job and has no room for a question, so the

@@ -1626,11 +1626,12 @@ changes nothing visible costs no host repaint. `setWidget(undefined)` (the lines
 
 ### Child callbacks: the question channel (`subagent_callback`)
 
-A child can ask its launcher a question and wait for the answer inside the same run. Four pieces
-carry it: `src/callback-tool.ts` (the tool and the extras verdict), `CallbackChannel` plus the
-`JobRecord.pending` field in `src/background-jobs.ts` (the state and the plumbing),
-`buildChildQuestionMessage` in `src/job-messages.ts` (the message), and the `onQuestion` wiring in
-`extensions/index.ts`.
+A child can ask its launcher a question and wait for the answer inside the same run. Five pieces
+carry it: `src/callback-tool.ts` (the tool), `resolveChildTools` plus `ChildToolExtras` in
+`src/extension-binding.ts` (the extras verdict, next to the tool names and patterns it reads),
+`CallbackChannel` plus the `JobRecord.pending` field in `src/background-jobs.ts` (the state and the
+plumbing), `buildChildQuestionMessage` in `src/job-messages.ts` (the message), and the `onQuestion`
+wiring in `extensions/index.ts`.
 
 **The future lives in the registry's `JobRecord`, not in the tool.** `channel.ask(question)` stores
 `{ question, askedAt, resolve }` in `record.pending` and hands back a promise plus `close`; the
@@ -1666,7 +1667,8 @@ precise, `customTools` is `undefined` (never an empty array) when the extras wit
 when no channel exists: absence is what both the SDK option and the allowlist merge read as "no
 extras".
 
-**The allowlist merge and the SDK's order.** `resolveChildTools(agent, disallowChildCallback)`
+**The allowlist merge and the SDK's order.** `resolveChildTools(agent, disallowChildCallback)` (in
+`src/extension-binding.ts`)
 returns `{ injectCallback, grantJobTool, extraToolNames }` and is resolved on the **effective**
 agent, after `applyInvocationOverride`, so a per-call `tools` override decides the extras too:
 `grantJobTool` follows `subagent` being effectively available (listed in `tools` or no list at all,
@@ -1705,6 +1707,22 @@ never re-enable. It travels through the same `settingsCache` as `agentOverrides`
 verdict and the agent can never disagree inside one call. A launch after the TTL expires re-reads
 the file, which is the same reload rule every other setting follows.
 
+**The question block derives its state on every paint.** The `subagent-question` message is persisted
+into the transcript, so nothing stored in its `details` can change afterwards: the block's color is
+resolved in `render()` from the live job registry instead. `src/render-question.ts` holds the two pure
+pieces — `resolveQuestionStatus` (open, answered, closed without an answer, cancelled) and
+`questionStatusView` (background token plus title suffix) — and
+`createRenderSubagentQuestionMessage(getJob)` in `src/render-extensions.ts` is the component that calls
+them, with `(id) => jobs.get(id)` injected by the wiring. Identity is the question, not the job:
+`details.askedAt` is compared against `callback.pending.askedAt`, so a job that asks twice keeps each
+message's own state; a message without `askedAt` (one persisted by an earlier build) and a job the
+registry no longer knows (pruned from the recent 50, or a restart) both render as pending, which is
+what the transcript said when it was written. Two questions of the same job that are already past
+share the verdict derived from the lifetime counters, because the snapshot keeps no per-question
+history. There is no `invalidate` in `MessageRenderOptions`, so the color follows the question at the
+next repaint of the transcript, not at the instant of the answer; the `builtFor` guard keeps every
+paint in between from rebuilding the box.
+
 ## Extension wiring (background jobs)
 
 `extensions/index.ts`'s default export wires all four modules above into the two registered tools,
@@ -1721,6 +1739,11 @@ the message renderer, the `/subagents` command, and three event handlers — all
   the global toggle. The closure-local `expanded` this introduces is reset to the current global
   value every time the host rebuilds this component (on the global toggle itself, a resize, or a
   theme change) — a click only persists until the next such rebuild.
+- `pi.registerMessageRenderer(SUBAGENT_QUESTION_MESSAGE_TYPE, createRenderSubagentQuestionMessage(...))`:
+  renders the question a child asked, boxed with `toolPendingBg` while it waits and repainted
+  `toolSuccessBg`/`toolErrorBg` once it is answered or dies unanswered; the state comes from the job
+  registry through the injected `GetJobSnapshot` lookup (see the question-block note above), not from
+  the message's own details.
 - `pi.registerCommand("subagents", ...)`: `/subagents` (list), `/subagents status <id>`,
   `/subagents cancel <id>`, `/subagents retry|continue [id]`, `/subagents clear`, dispatched
   through `parseSubagentsCommand`; the `status` case looks the snapshot up with `jobs.get(id)`

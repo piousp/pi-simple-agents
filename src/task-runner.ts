@@ -4,7 +4,8 @@ import { createAgentSession, DefaultResourceLoader, SessionManager, type ModelRe
 import type { AgentConfig } from "./agents.ts";
 import { applyInvocationOverride } from "./agents.ts";
 import type { CallbackChannel } from "./background-jobs.ts";
-import { createSubagentCallbackTool, resolveChildTools } from "./callback-tool.ts";
+import { createSubagentCallbackTool } from "./callback-tool.ts";
+import { resolveChildTools } from "./extension-binding.ts";
 import { runAgentViaSdk, type AgentRunResult, type RunAgentViaSdkOptions } from "./run.ts";
 import type { ProgressTracker } from "./progress.ts";
 import { buildLoaderOptions } from "./loader-config.ts";
@@ -179,6 +180,7 @@ export async function runSingleTask(
         // back through the same channel (see src/callback-tool.ts).
         customTools,
         extraToolNames: extras.extraToolNames,
+        excludedToolNames: extras.excludeToolNames,
         mode,
       },
     );

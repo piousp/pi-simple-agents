@@ -13,3 +13,10 @@ export function formatRunResult(result: AgentRunResult): FormattedResults {
   }
   return { text: result.finalText ?? NO_FINAL_TEXT, isError: false };
 }
+
+/** A tool call that could not run: the message is what the model reads and what
+    the host records under details, with isError marking the failure. The one
+    shape this package returns from a failed tool call. */
+export function errorToolResult(error: string) {
+  return { content: [{ type: "text" as const, text: error }], details: { error }, isError: true };
+}

@@ -5,7 +5,7 @@ import type { AgentRunResult } from "./run.ts";
 import { isValidTimeoutMs } from "./run.ts";
 import { isValidMaxTurns } from "./overrides.ts";
 import { runIdDirName } from "./subagent-session.ts";
-import { isActive, type CancelResult, type InjectKind, type InjectResult, type JobSnapshot } from "./background-jobs.ts";
+import { isActive, type CancelResult, type InjectKind, type InjectResult, type JobCallbackPending, type JobSnapshot } from "./background-jobs.ts";
 import {
   RECONCILED_RUN_STATUSES,
   type CacheWaste,
@@ -50,12 +50,19 @@ const WIDGET_MODEL_WIDTH = 32;
 // status — and none of them can drift apart.
 export const WAITING_FOR_ANSWER = "waiting for answer";
 
-type PendingQuestion = { readonly question: string; readonly askedAt: number };
+// An open question is answered through the job tool: a steer interrupts the
+// live turn, a followUp queues behind it, and the registry gives either one to
+// the waiting question. One text for every caller that has to say how to
+// answer — this module's status view and the injected question message
+// (src/job-messages.ts).
+export function answerHint(jobId: string): string {
+  return `Answer with the subagent_job tool \u2014 action "steer" (or "followUp") and id ${jobId}.`;
+}
 
 // How long the question has been open is the reader's cue to act, so it rides
 // in the segment's own prefix; each view then appends the question at its own
 // width (the one-line list previews it, the detailed views show it whole).
-function waitingPrefix(pending: PendingQuestion, now: number): string {
+function waitingPrefix(pending: JobCallbackPending, now: number): string {
   return `${WAITING_FOR_ANSWER} (${formatElapsed(now - pending.askedAt)}):`;
 }
 
@@ -521,7 +528,7 @@ export function buildJobStatusText(job: JobSnapshot, now: number, theme: Progres
   if (pending) {
     // The detailed view: the question whole, and the one line that unblocks it.
     lines.push(`  ${waitingPrefix(pending, now)} ${pending.question}`);
-    lines.push(`  Answer with the subagent_job tool \u2014 action "steer" and id ${job.id}.`);
+    lines.push(`  ${answerHint(job.id)}`);
   }
   const history = job.progress.history;
   if (history.length > 0) {

@@ -2,7 +2,8 @@ import { formatRunResult } from "./format-results.ts";
 import { firstLine, truncate } from "./text-utils.ts";
 import { toAggregatedUsage, type AggregatedUsage } from "./usage.ts";
 import type { AgentRunResult } from "./run.ts";
-import type { JobSnapshot, JobTask, SettledJob } from "./background-jobs.ts";
+import type { JobCallback, JobSnapshot, JobTask, SettledJob } from "./background-jobs.ts";
+import { answerHint } from "./job-view.ts";
 import type { InvocationOverride } from "./overrides.ts";
 
 // Pure assembly of a settled job's result shape — runId/run/usage,
@@ -64,7 +65,7 @@ interface SubagentJobMessageDetailsBase {
   /** The job's callback question counters, for a job that asked at least one.
       Absent — not present-but-undefined — when it asked none, the same
       presence rule as params in buildSubagentAckResult. */
-  questions?: { asked: number; answered: number };
+  questions?: Pick<JobCallback, "asked" | "answered">;
 }
 
 // Status-keyed discriminated union over SettledJob["state"]["status"]:
@@ -130,7 +131,7 @@ const DELIVERY_OPTIONS_BY_STATUS: Record<SettledJob["state"]["status"], Subagent
 // once a job has asked something. Undefined keeps the key out of details
 // entirely, so a job that never asked is byte-identical to the pre-callback
 // message.
-function askedQuestions(job: SettledJob): { asked: number; answered: number } | undefined {
+function askedQuestions(job: SettledJob): Pick<JobCallback, "asked" | "answered"> | undefined {
   const callback = job.callback;
   if (callback === undefined || callback.asked === 0) return undefined;
   return { asked: callback.asked, answered: callback.answered };
@@ -201,6 +202,14 @@ export interface SubagentQuestionMessageDetails {
   runId: string;
   task: JobTask;
   question: string;
+  /** Identity of THIS question: the `askedAt` the registry stamped on
+      JobSnapshot.callback.pending when the child asked, so a renderer holding
+      only the persisted message can tell two questions of the same job apart.
+      Absent — not present-but-undefined — when the snapshot carried no pending
+      question, which is the presence rule `params` and `callback` follow too.
+      A renderer reads a missing key as "no identity to compare": a message
+      without it is rendered from the job alone, never guessed from totals. */
+  askedAt?: number;
 }
 
 export interface SubagentQuestionMessage {
@@ -227,20 +236,32 @@ export function buildChildQuestionMessage(
   question: string,
 ): { message: SubagentQuestionMessage; options: { triggerTurn: true; deliverAs: "followUp" } } {
   const header = `Subagent job ${job.id} (${job.task.agent}) is waiting for an answer:`;
-  // The instruction names both actions because either one reaches the open
-  // question: the registry answers it with the injected message, and only when
-  // no question is pending does the message become a plain steer/followUp.
+  // The hint verbatim, then this message's own two sentences around it: what
+  // the answer does, and that leaving the question alone is legitimate.
   const instruction =
-    `Answer with the subagent_job tool \u2014 action "steer" (or "followUp") and id ${job.id} \u2014 ` +
-    "and what you send is delivered to the child as the answer to its question. " +
+    `${answerHint(job.id)} ` +
+    "What you send is delivered to the child as the answer to its question. " +
     "If no answer is needed, do nothing: the question expires on its own timeout.";
+  // The question's identity rides with it, taken from the open question itself
+  // rather than derived from this message: two questions of the same job differ
+  // only by this stamp, and a renderer comparing it against the job's current
+  // callback.pending is what tells an open question from an answered one or one
+  // that died unanswered. Omitted — never present-but-undefined — when no
+  // question is pending, so the pre-field message shape is preserved.
+  const askedAt = job.callback?.pending?.askedAt;
 
   return {
     message: {
       customType: SUBAGENT_QUESTION_MESSAGE_TYPE,
       content: [header, question, instruction].join("\n\n"),
       display: true,
-      details: { jobId: job.id, runId: job.runId, task: job.task, question },
+      details: {
+        jobId: job.id,
+        runId: job.runId,
+        task: job.task,
+        question,
+        ...(askedAt !== undefined ? { askedAt } : {}),
+      },
     },
     options: { triggerTurn: true, deliverAs: "followUp" },
   };

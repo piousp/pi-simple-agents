@@ -17,7 +17,6 @@ import { SUBAGENT_JOB_DESCRIPTION } from "../../src/tool-description.ts";
 import { buildSubagentResultText } from "../../src/render-result.ts";
 import { childSessionDir } from "../../src/subagent-session.ts";
 import { SUBAGENT_QUESTION_MESSAGE_TYPE, SUBAGENT_RESULT_MESSAGE_TYPE } from "../../src/job-messages.ts";
-import { renderSubagentQuestionMessage } from "../../src/render-extensions.ts";
 import type { SessionHistory } from "../../src/session-history.ts";
 import type { AgentConfig } from "../../src/agents.ts";
 import type { AgentRegistryPaths } from "../../src/agent-registry.ts";
@@ -3587,15 +3586,41 @@ test("wiring: a child's open question delivers exactly one subagent-question mes
   assert.equal(questionMessages().length, 1, "a job whose child never asks delivers no question message");
 });
 
-// T48: the question message gets a renderer of its own, registered for its own
-// custom type. The registered function must be the one src/render-extensions.ts
-// exports: a session that persisted a subagent-question message renders through
-// the shipped component, not a copy that could drift from it.
-test("wiring: the subagent-question message renderer is registered for its own custom type", async () => {
+// T17: the question message gets a renderer of its own, registered for its own
+// custom type. The registration now receives the product of
+// createRenderSubagentQuestionMessage, so the old identity assertion (the
+// registered function is the module-level constant) has nothing left to compare
+// against — and a copy that drifted from the shipped one would still be a
+// function. What must hold instead is the behavior a persisted message needs: a
+// renderer exists for the type, and a question whose job the registry no longer
+// holds (pruned, or asked in a previous session) renders in the state it was
+// sent in — pending, with no suffix.
+test("wiring: the subagent-question message renderer renders an unknown job's question as pending", async () => {
   const pi = makeFakePi();
   await extensionFactory(pi as unknown as ExtensionAPI);
 
   const registered = pi.messageRenderers.get(SUBAGENT_QUESTION_MESSAGE_TYPE);
   assert.ok(registered, `a renderer must be registered for ${SUBAGENT_QUESTION_MESSAGE_TYPE}`);
-  assert.equal(registered, renderSubagentQuestionMessage);
+  assert.equal(typeof registered, "function");
+
+  const message = {
+    customType: SUBAGENT_QUESTION_MESSAGE_TYPE,
+    content: "the raw content",
+    display: true as const,
+    details: {
+      jobId: "S9999",
+      runId: "call-1",
+      task: { agent: "scout", task: "may I deploy now?" },
+      question: "may I deploy now?",
+      askedAt: 1500,
+    },
+  };
+  const component = registered!(message as any, { expanded: false, outputPad: 1 } as any, fakeTheme as any) as any;
+  const text = component.render(200).join("\n");
+  assert.match(text, /subagent scout asks/);
+  assert.match(text, /\u00b7 job S9999/);
+  assert.match(text, /may I deploy now\?/);
+  assert.match(text, /reply with subagent_job steer/);
+  assert.match(text, /bg:toolPendingBg/);
+  assert.doesNotMatch(text, /\u00b7 answered|\u00b7 no answer|\u00b7 cancelled/);
 });

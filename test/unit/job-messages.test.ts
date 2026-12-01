@@ -221,13 +221,36 @@ test("buildChildQuestionMessage: names job and agent, quotes the question, and w
   // Ignoring the question stays legitimate: it expires on its own timeout.
   assert.match(message.content, /timeout/i);
 
+  // T10: the identity of THAT question travels with the message — the same
+  // askedAt the registry stamped on callback.pending — because two questions of
+  // the same job are told apart by it, and only by it.
+  assert.deepEqual(message.details, {
+    jobId: "S1003",
+    runId: "call-1",
+    task: job.task,
+    question: "may I deploy now?",
+    askedAt: 1500,
+  });
+  assert.deepEqual(options, { triggerTurn: true, deliverAs: "followUp" });
+});
+
+// T11: with no question open the snapshot carries no pending (the presence rule
+// in background-jobs.ts toSnapshot), so there is no identity to copy and the key
+// is OMITTED — never present-but-undefined, the rule params and callback follow.
+// A message persisted by a build without this field is then the same shape as a
+// fresh one, which is what makes "no identity to compare" recognizable.
+test("buildChildQuestionMessage: details omits askedAt when the snapshot carries no pending question", () => {
+  const job = runningSnapshot({ callback: { asked: 1, answered: 1 } });
+
+  const { message } = buildChildQuestionMessage(job, "may I deploy now?");
+
+  assert.equal(Object.hasOwn(message.details, "askedAt"), false);
   assert.deepEqual(message.details, {
     jobId: "S1003",
     runId: "call-1",
     task: job.task,
     question: "may I deploy now?",
   });
-  assert.deepEqual(options, { triggerTurn: true, deliverAs: "followUp" });
 });
 
 test("buildJobCompletionMessage: errored (infrastructure) header carries the exception, no run", () => {

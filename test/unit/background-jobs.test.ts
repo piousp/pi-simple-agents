@@ -872,7 +872,11 @@ test("steer: a pending question takes the message as its answer, leaving the liv
   assert.deepEqual(calls, []);
   assert.deepEqual(await asked.settled, { status: "answered", answer: "use A" });
   // Answered, not merely closed: the counter moved and nothing waits anymore.
-  assert.deepEqual(registry.get(job.id)?.callback, { asked: 1, answered: 1 });
+  assert.deepEqual(registry.get(job.id)?.callback, {
+    asked: 1,
+    answered: 1,
+    settled: [{ askedAt: 1_000, outcome: "answered" }],
+  });
   // The run itself keeps going — an answer is not a cancel.
   assert.equal(registry.get(job.id)?.state.status, "running");
 
@@ -891,7 +895,11 @@ test("followUp: a pending question takes the message as its answer without exten
   assert.deepEqual(result, { kind: "answered", job: registry.get(job.id) });
   assert.deepEqual(calls, []); // nothing was queued for the model
   assert.deepEqual(await asked.settled, { status: "answered", answer: "use B" });
-  assert.deepEqual(registry.get(job.id)?.callback, { asked: 1, answered: 1 });
+  assert.deepEqual(registry.get(job.id)?.callback, {
+    asked: 1,
+    answered: 1,
+    settled: [{ askedAt: 1_000, outcome: "answered" }],
+  });
 
   // followUp's normal path keeps the job alive until the queued message is
   // processed; an answer has no such tail, so the run settles as soon as its
@@ -915,7 +923,11 @@ test("steer: after the answer is delivered, the next steer reaches the live sess
   assert.equal(second.kind, "injected");
   assert.deepEqual(calls, [{ which: "steer", message: "and fix the header too" }]);
   assert.deepEqual(await asked.settled, { status: "answered", answer: "use A" });
-  assert.deepEqual(registry.get(job.id)?.callback, { asked: 1, answered: 1 });
+  assert.deepEqual(registry.get(job.id)?.callback, {
+    asked: 1,
+    answered: 1,
+    settled: [{ askedAt: 1_000, outcome: "answered" }],
+  });
 
   d.resolve(sampleRunResult("scout", "x"));
   await registry.whenIdle();
@@ -938,7 +950,11 @@ test("cancel: a pending question settles as cancelled and never counts as answer
   // A cancel ends the child's wait instead of leaving it blocked on an answer
   // no one will send; it is a settlement, not an answer.
   assert.deepEqual(await settlementOf(asked), { status: "cancelled" });
-  assert.deepEqual(registry.get(job.id)?.callback, { asked: 1, answered: 0 });
+  assert.deepEqual(registry.get(job.id)?.callback, {
+    asked: 1,
+    answered: 0,
+    settled: [{ askedAt: 1_000, outcome: "cancelled" }],
+  });
   assert.equal(registry.get(job.id)?.state.status, "cancelling");
 
   d.resolve(sampleRunResult("scout", "x"));
@@ -953,7 +969,11 @@ test("cancelAll and a settle with a question open both release it as cancelled, 
 
   broadcast.registry.cancelAll();
   assert.deepEqual(await settlementOf(asked), { status: "cancelled" });
-  assert.deepEqual(broadcast.registry.get(first.job.id)?.callback, { asked: 1, answered: 0 });
+  assert.deepEqual(broadcast.registry.get(first.job.id)?.callback, {
+    asked: 1,
+    answered: 0,
+    settled: [{ askedAt: 1_000, outcome: "cancelled" }],
+  });
   first.d.resolve(sampleRunResult("scout", "x"));
   await broadcast.registry.whenIdle();
 
@@ -967,7 +987,11 @@ test("cancelAll and a settle with a question open both release it as cancelled, 
 
   assert.deepEqual(await settlementOf(askedToo), { status: "cancelled" });
   const settledSnapshot = solo.registry.get(second.job.id);
-  assert.deepEqual(settledSnapshot?.callback, { asked: 1, answered: 0 });
+  assert.deepEqual(settledSnapshot?.callback, {
+    asked: 1,
+    answered: 0,
+    settled: [{ askedAt: 1_000, outcome: "cancelled" }],
+  });
   assert.equal(settledSnapshot?.state.status, "completed");
 });
 
@@ -979,7 +1003,11 @@ test("callback: close withdraws its own question and a late close never clears a
   withdrawn.close();
   // The asker gave up: the registry no longer offers the question to steer, so
   // a message goes back to being an ordinary injection.
-  assert.deepEqual(registry.get(job.id)?.callback, { asked: 1, answered: 0 });
+  assert.deepEqual(registry.get(job.id)?.callback, {
+    asked: 1,
+    answered: 0,
+    settled: [{ askedAt: 1_000, outcome: "expired" }],
+  });
 
   const answered = openQuestion(io, "which file now?");
   await registry.steer(job.id, "use A");
@@ -991,6 +1019,10 @@ test("callback: close withdraws its own question and a late close never clears a
     asked: 3,
     answered: 1,
     pending: { question: "and which directory?", askedAt: 1_000 },
+    settled: [
+      { askedAt: 1_000, outcome: "expired" },
+      { askedAt: 1_000, outcome: "answered" },
+    ],
   });
 
   d.resolve(sampleRunResult("scout", "x"));
@@ -1008,7 +1040,11 @@ test("callback: the snapshot omits the key until the first question, then counts
   openQuestion(io, "which file?");
   await registry.steer(job.id, "use A");
 
-  assert.deepEqual(registry.get(job.id)?.callback, { asked: 1, answered: 1 });
+  assert.deepEqual(registry.get(job.id)?.callback, {
+    asked: 1,
+    answered: 1,
+    settled: [{ askedAt: 1_000, outcome: "answered" }],
+  });
 
   d.resolve(sampleRunResult("scout", "x"));
   await registry.whenIdle();
@@ -1046,6 +1082,106 @@ test("onQuestion: fires once per opened question, is silent on a refused ask, an
   assert.equal(seen.length, 2);
   assert.deepEqual(seen[1], { id: job.id, question: "boom?", pending: "boom?" });
   assert.ok(warnSpy.mock.calls.some((call) => String(call.arguments[0]).includes("onQuestion handler threw")));
+
+  d.resolve(sampleRunResult("scout", "x"));
+  await registry.whenIdle();
+});
+
+// B1: the per-question settlement record. The lifetime counter below says one
+// question was answered; `settled` says *which* one, so a later question of the
+// same job can never inherit this verdict.
+test("callback: an answered question is recorded in callback.settled under its own askedAt", async () => {
+  const { registry } = harness();
+  const { job, d, io } = await startCallbackJob(registry);
+  openQuestion(io, "which file?");
+
+  await registry.steer(job.id, "use A");
+
+  assert.deepEqual(registry.get(job.id)?.callback, {
+    asked: 1,
+    answered: 1,
+    settled: [{ askedAt: 1_000, outcome: "answered" }],
+  });
+
+  d.resolve(sampleRunResult("scout", "x"));
+  await registry.whenIdle();
+});
+
+// B2: a cancel settles the open question too, and the record says which shape
+// of ending it was — a cancellation is not an answer.
+test("callback: a question its cancelled job held open is recorded as cancelled", async () => {
+  const { registry } = harness();
+  const { job, d, io } = await startCallbackJob(registry);
+  openQuestion(io, "which file?");
+
+  assert.equal(registry.cancel(job.id).kind, "cancelling");
+
+  assert.deepEqual(registry.get(job.id)?.callback, {
+    asked: 1,
+    answered: 0,
+    settled: [{ askedAt: 1_000, outcome: "cancelled" }],
+  });
+
+  d.resolve(sampleRunResult("scout", "x"));
+  await registry.whenIdle();
+});
+
+// B3: the withdrawal path — the tool's own timeout or abort calls close() — is
+// the only producer of "expired", and it fires only while the question is still
+// open: a close landing after the question settled belongs to that past
+// question and must not restate it as expired.
+test("callback: close records an open question as expired, and never restates a settled one", async () => {
+  const { registry, clock } = harness();
+  const { job, d, io } = await startCallbackJob(registry);
+
+  const withdrawn = openQuestion(io, "which file?");
+  withdrawn.close();
+  assert.deepEqual(registry.get(job.id)?.callback, {
+    asked: 1,
+    answered: 0,
+    settled: [{ askedAt: 1_000, outcome: "expired" }],
+  });
+
+  // A later question, with an identity of its own, answered and then closed by
+  // the handle that had already been consumed as an answer.
+  clock.advance(500);
+  const answered = openQuestion(io, "which file now?");
+  await registry.steer(job.id, "use A");
+  answered.close();
+  assert.deepEqual(registry.get(job.id)?.callback, {
+    asked: 2,
+    answered: 1,
+    settled: [
+      { askedAt: 1_000, outcome: "expired" },
+      { askedAt: 1_500, outcome: "answered" },
+    ],
+  });
+
+  d.resolve(sampleRunResult("scout", "x"));
+  await registry.whenIdle();
+});
+
+// B4: two questions closed in the same run. The record is per question, in the
+// order they were asked, each entry carrying the identity of its own question —
+// which is exactly what the lifetime totals cannot express.
+test("callback: two questions closed in one run are recorded in ask order, each with its own askedAt", async () => {
+  const { registry, clock } = harness();
+  const { job, d, io } = await startCallbackJob(registry);
+
+  openQuestion(io, "which file?");
+  await registry.steer(job.id, "use A");
+  clock.advance(2_000);
+  const second = openQuestion(io, "which directory?");
+  second.close();
+
+  assert.deepEqual(registry.get(job.id)?.callback, {
+    asked: 2,
+    answered: 1,
+    settled: [
+      { askedAt: 1_000, outcome: "answered" },
+      { askedAt: 3_000, outcome: "expired" },
+    ],
+  });
 
   d.resolve(sampleRunResult("scout", "x"));
   await registry.whenIdle();

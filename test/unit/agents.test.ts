@@ -1653,6 +1653,47 @@ test("loadSettings: non-object agentOverrides in settings file falls back to {} 
   }
 });
 
+// The kill switch is a safety decision, not a side effect of the override
+// table being readable: an agentOverrides value that cannot be used must not
+// silently re-enable child callbacks, because the file said disallow.
+test("loadSettings: a non-object agentOverrides does not discard the disallowChildCallback the same file declares", async (t) => {
+  const dir = makeTmpDir();
+  try {
+    const userSettingsPath = path.join(dir, "user-settings.json");
+    const brokenSettingsPath = path.join(dir, "broken-settings.json");
+
+    fs.writeFileSync(
+      userSettingsPath,
+      JSON.stringify({
+        "pi-simple-agents": { disallowChildCallback: true, agentOverrides: "x" },
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(brokenSettingsPath, "{ not valid json", "utf8");
+
+    const warnSpy = t.mock.method(console, "warn", () => {});
+
+    // The other branch stays as it was: with nothing to read there is no
+    // declaration to honour, so the flag keeps its materialized default.
+    assert.equal((await loadSettings(brokenSettingsPath)).disallowChildCallback, false);
+
+    const settings = await loadSettings(userSettingsPath);
+
+    assert.equal(settings.disallowChildCallback, true);
+    assert.deepEqual(settings.agentOverrides, {});
+
+    const messages = warnSpy.mock.calls.map((call) => call.arguments[0] as string);
+    assert.ok(messages.includes(`pi-simple-agents: failed to parse settings file ${brokenSettingsPath}`));
+    assert.ok(
+      messages.includes(
+        `pi-simple-agents: "agentOverrides" in ${userSettingsPath} is not an object; ignoring it`,
+      ),
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("loadSettings: two synchronous un-awaited calls with the same cache Map and paths return Object.is-equal promises", () => {
   const dir = makeTmpDir();
   try {

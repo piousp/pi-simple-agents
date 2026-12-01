@@ -7,6 +7,7 @@
 - New: the launch grants `subagent_job` to the agents that can actually launch subagents (`subagent` listed in `tools` and not denied), with `disallowedTools: subagent_job` as the escape.
 - New: `pi-simple-agents.disallowChildCallback` in `settings.json` withholds `subagent_callback` from every child of the session (boolean, default `false`, OR-ed between user and project), and `disallowedTools: subagent_callback` withholds it per agent.
 - New: a job waiting on a question shows `waiting for answer` in the widget, `/subagents list`, `/subagents status` and the `/subagents peek` header, and its completion message reports `Questions to its caller: N asked, M answered.`
+- New: the question message renders as a block that reports its own outcome: pending while it waits, green `· answered` once answered, red `· no answer` or `· cancelled` when it dies unanswered, resolved from the live job on the next repaint.
 
 ## 1.6.0
 

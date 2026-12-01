@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   needsExtensionBinding,
+  PACKAGE_TOOL_NAMES,
   SUBAGENT_TOOL_NAME,
   SUBAGENT_JOB_TOOL_NAME,
   missingRequestedTools,
@@ -70,6 +71,16 @@ test("needsExtensionBinding: the package's own subagent_job tool is excluded too
 test("missingRequestedTools: a requested package tool is never reported missing", () => {
   assert.deepEqual(missingRequestedTools([], [SUBAGENT_TOOL_NAME, SUBAGENT_JOB_TOOL_NAME]), []);
   assert.deepEqual(missingRequestedTools([], [SUBAGENT_JOB_TOOL_NAME, "mcp__srv__tool"]), ["mcp__srv__tool"]);
+});
+
+// The callback is the third tool this package registers and injects, so a child
+// whose frontmatter asks for it is asking for a tool that does exist: counting it
+// as missing failed the run outright with "requested tool(s) never registered"
+// instead of running without the tool the run had deliberately withheld.
+test("missingRequestedTools: the package's own subagent_callback is never missing either", () => {
+  assert.equal(PACKAGE_TOOL_NAMES.has("subagent_callback"), true);
+  assert.deepEqual(missingRequestedTools([], [SUBAGENT_TOOL_NAME, SUBAGENT_JOB_TOOL_NAME, "subagent_callback"]), []);
+  assert.deepEqual(missingRequestedTools([], ["subagent_callback", "mcp__srv__tool"]), ["mcp__srv__tool"]);
 });
 
 test("needsExtensionBinding: a real package tool alongside the subagent tool still returns true", () => {

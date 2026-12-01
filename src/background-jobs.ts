@@ -34,6 +34,32 @@ export type JobState =
   | { readonly status: "failed"; readonly settledAt: number; readonly result: AgentRunResult }
   | { readonly status: "errored"; readonly settledAt: number; readonly error: string };
 
+/** The question a job is waiting on, as its snapshot reports it: the text the
+    child asked and the stamp the registry gave it when it was asked. The stamp
+    is the identity every answer and every recorded ending is matched against. */
+export interface JobCallbackPending {
+  readonly question: string;
+  readonly askedAt: number;
+}
+
+/** A job's callback block (JobSnapshot.callback): the lifetime question
+    counters, the question open right now, if any, and the outcome of every
+    question already closed. The one declaration of the shape — every view that
+    reads the block narrows this one instead of redeclaring it. */
+export interface JobCallback {
+  readonly asked: number;
+  readonly answered: number;
+  readonly pending?: JobCallbackPending;
+  /** The outcome of every question already closed, each identified by the
+      `askedAt` the registry stamped on it when it was asked. The lifetime
+      counters above cannot say which question got what, so a renderer
+      reading only them repaints a question that died unanswered with the
+      verdict of an earlier one; this list is the per-question answer. Its
+      key is omitted while no question has closed, the same presence rule
+      as the rest of the block. */
+  readonly settled?: readonly SettledQuestion[];
+}
+
 export interface JobSnapshot {
   readonly id: string;
   readonly runId: string;
@@ -53,14 +79,19 @@ export interface JobSnapshot {
       still waiting, if any. Absent until the first question — the same
       presence rule as sessionFile — and `pending` is absent unless a question
       is open right now. */
-  readonly callback?: {
-    readonly asked: number;
-    readonly answered: number;
-    readonly pending?: { readonly question: string; readonly askedAt: number };
-  };
+  readonly callback?: JobCallback;
 }
 
 export type SettledJob = JobSnapshot & { readonly state: Extract<JobState, { settledAt: number }> };
+
+/** How one already-closed question ended, keyed by its `askedAt`: answered with
+    a message, cancelled (the job was cancelled or settled under it), or expired
+    (the asker withdrew it — the tool's own timeout or abort). Every closed
+    question ends up in exactly one of these, and only here. */
+export interface SettledQuestion {
+  readonly askedAt: number;
+  readonly outcome: "answered" | "cancelled" | "expired";
+}
 
 // How a callback question ended: someone answered it with a message, or it was
 // cancelled (its job was cancelled or settled) before anyone answered.
@@ -168,10 +199,9 @@ export function isActive(state: JobState): boolean {
 
 // The question a job is waiting on: the parent's next steer/followUp is its
 // answer. The record drops the entry the moment it settles, so the promise can
-// never resolve twice.
-interface PendingQuestion {
-  readonly question: string;
-  readonly askedAt: number;
+// never resolve twice. The snapshot half of it is JobCallbackPending; the
+// resolver is the record's own and never leaves this module.
+interface PendingQuestion extends JobCallbackPending {
   readonly resolve: (settlement: CallbackSettlement) => void;
 }
 
@@ -191,10 +221,12 @@ interface JobRecord {
   // callbacks; steer/followUp inject through it (see inject below).
   live: LiveSessionApi | null;
   // Callback questions this job asked (JobSnapshot.callback): the two counters
-  // are lifetime totals, `pending` is the one question still unanswered.
+  // are lifetime totals, `pending` is the one question still unanswered, and
+  // `settled` is the per-question record of those already closed.
   asked: number;
   answered: number;
   pending: PendingQuestion | null;
+  settled: SettledQuestion[];
 }
 
 function toSnapshot(record: JobRecord): JobSnapshot {
@@ -214,7 +246,9 @@ function toSnapshot(record: JobRecord): JobSnapshot {
   // The callback block follows the same presence rule: a job that never asked
   // a question keeps the shape it had before the field existed.
   if (record.asked === 0) return withSessionFile;
-  const callback: NonNullable<JobSnapshot["callback"]> = { asked: record.asked, answered: record.answered };
+  const callback: NonNullable<JobSnapshot["callback"]> = record.settled.length === 0
+    ? { asked: record.asked, answered: record.answered }
+    : { asked: record.asked, answered: record.answered, settled: [...record.settled] };
   const pending = record.pending;
   if (pending === null) return { ...withSessionFile, callback };
   return { ...withSessionFile, callback: { ...callback, pending: { question: pending.question, askedAt: pending.askedAt } } };
@@ -294,6 +328,14 @@ export function createJobRegistry(deps: JobRegistryDeps): JobRegistry {
     const pending = record.pending;
     if (pending === null) return;
     record.pending = null;
+    // Recorded before the promise resolves, under the askedAt of the question
+    // being settled: a consumer that wakes on the settlement already reads the
+    // snapshot that explains it. A cancel is not an answer, so it leaves the
+    // lifetime counter alone while still getting its own entry here.
+    record.settled.push({
+      askedAt: pending.askedAt,
+      outcome: settlement.status === "answered" ? "answered" : "cancelled",
+    });
     if (settlement.status === "answered") record.answered += 1;
     pending.resolve(settlement);
   }
@@ -348,10 +390,13 @@ export function createJobRegistry(deps: JobRegistryDeps): JobRegistry {
           settled,
           // Withdraws this question, by identity: a close arriving after the
           // question settled belongs to that past question and must never
-          // clear a newer one the job has opened since.
+          // clear a newer one the job has opened since — nor restate one that
+          // already has its outcome as "expired". The identity check is the
+          // whole guard, so this is the only place "expired" is written.
           close: () => {
             if (record.pending !== pending) return;
             record.pending = null;
+            record.settled.push({ askedAt: pending.askedAt, outcome: "expired" });
             emitChange();
           },
         };
@@ -380,6 +425,7 @@ export function createJobRegistry(deps: JobRegistryDeps): JobRegistry {
       asked: 0,
       answered: 0,
       pending: null,
+      settled: [],
     };
     jobs.set(id, record);
 
