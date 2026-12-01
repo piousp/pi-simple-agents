@@ -1697,6 +1697,18 @@ question, so the message names the job and the agent without a second lookup, an
 with `triggerTurn: true` and `deliverAs: "followUp"`: a question nobody is woken for would simply
 expire, and queueing behind an in-flight turn is the same rule the completion message follows.
 
+**A question is a `followUp`, so a blocked caller defers it.** `deliverAs: "followUp"` is what keeps a
+question from interrupting work in progress, and it is also the reason a nested question cannot be
+answered the instant it is asked: a subagent waiting inside its own `subagent_callback` call has not
+ended its turn, so its child's question is delivered only once that turn unblocks — that is, once
+its own caller answers it. Two consequences follow, both deliberate. The nested question is never
+lost, because the message is queued rather than dropped and the registry holds its future meanwhile.
+Its `timeoutMs` keeps running regardless, so a chain whose upper levels answer slowly lets the lower
+question expire; the child then takes the error and decides on its own, which is the same contract as
+any unanswered question. Switching the nested delivery to `steer` would remove the delay and break the
+rule that a message never interrupts a turn already in progress, so the delay is documented rather
+than engineered away.
+
 **The setting is read where the agent is resolved.** `readSettingsFile` materializes
 `disallowChildCallback` as a boolean in every branch, so `SubagentSettings.disallowChildCallback`
 is required and no consumer checks for `undefined`; `loadSettings` ORs the user and project values
