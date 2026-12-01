@@ -7,11 +7,11 @@ import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { createAgentRegistry, type AgentRegistryPaths } from "../src/agent-registry.ts";
 import { MAX_TIMEOUT_MS, type RunAgentViaSdkOptions } from "../src/run.ts";
 import { SUBAGENT_TOOL_NAME, SUBAGENT_JOB_TOOL_NAME } from "../src/extension-binding.ts";
-import { createRenderSubagentCall, renderSubagentResult, renderSubagentResultMessage, type GetAgents } from "../src/render-extensions.ts";
+import { createRenderSubagentCall, renderSubagentResult, renderSubagentResultMessage, renderSubagentQuestionMessage, type GetAgents } from "../src/render-extensions.ts";
 import { runSingleTask } from "../src/task-runner.ts";
 import { validateSubagentParams, resolveAgent, invocationOverrideOf, applyInvocationOverride } from "../src/validate.ts";
 import type { SubagentParams as ValidatedSubagentParams, ValidationResult } from "../src/validate.ts";
-import { buildSubagentToolResult, buildSubagentAckResult, buildJobCompletionMessage, SUBAGENT_RESULT_MESSAGE_TYPE, type SubagentJobMessageDetails } from "../src/job-messages.ts";
+import { buildSubagentToolResult, buildSubagentAckResult, buildJobCompletionMessage, buildChildQuestionMessage, SUBAGENT_RESULT_MESSAGE_TYPE, SUBAGENT_QUESTION_MESSAGE_TYPE, type SubagentJobMessageDetails } from "../src/job-messages.ts";
 import { createJobRegistry, createSettleBarrier, isActive, type JobSnapshot, type SettledJob, type JobTask } from "../src/background-jobs.ts";
 import { createJobWidget } from "../src/job-widget.ts";
 import { buildJobListText, buildJobStatusText, buildSubagentSessionText, buildSubagentStatusText, buildHelpText, parseSubagentsCommand, describeCancelResult, describeInjectResult, describeClearResult, jobNotFoundText, NO_JOBS_TEXT, resolveAutoTarget, resolveActiveTarget, ambiguousJobsText, buildRelaunchCandidatesText, buildRelaunchResultText, resolveRelaunchTarget, relaunchNotFoundText, notContinuableText, consumedOrphanText, noTaskText, agentNameNotOnDiskText, isConsumedOrphan, outOfRangeRelaunchFields, NO_RETRYABLE_RUNS_TEXT, NO_CONTINUABLE_RUNS_TEXT, type SubagentStatusAccumulator, type RelaunchKind } from "../src/job-view.ts";
@@ -206,6 +206,16 @@ function validateJobParams(raw: unknown): ValidationResult<{ action: JobAction; 
 // SettledJob, without needing a real job to actually run and settle.
 export function deliverJobResult(pi: Pick<ExtensionAPI, "sendMessage">, job: SettledJob): void {
   const { message, options } = buildJobCompletionMessage(job);
+  pi.sendMessage(message, options);
+}
+
+// The job registry's onQuestion hook, sibling of deliverJobResult above and
+// split the same way (pure assembly in src/job-messages.ts, the sendMessage
+// call here). No try/catch: notifyQuestion in src/background-jobs.ts already
+// contains a throwing handler and warns with its cause, so catching here would
+// only lose that reason and leave the question unnotified either way.
+export function deliverChildQuestion(pi: Pick<ExtensionAPI, "sendMessage">, job: JobSnapshot, question: string): void {
+  const { message, options } = buildChildQuestionMessage(job, question);
   pi.sendMessage(message, options);
 }
 
@@ -426,6 +436,10 @@ export default async function (
       uiRef?.ui?.setStatus(STATUS_KEY, buildSubagentStatusText(statusAcc));
     },
     onChange: (list) => widget.refresh(list),
+    // Fired synchronously when a child opens a question: the message wakes the
+    // coordinator's turn so it can answer with subagent_job steer, instead of
+    // the child blocking until its own timeout goes by.
+    onQuestion: (job, question) => deliverChildQuestion(pi, job, question),
   });
   const activeRunAgents = () =>
     new Map(jobs.list().filter((j) => isActive(j.state)).map((j) => [j.runId, j.task.agent] as const));
@@ -458,6 +472,11 @@ export default async function (
     mode: RunAgentViaSdkOptions["mode"];
     callerSessionFile: string | undefined;
     seedSessionFile?: string;
+    /** The settings kill switch as resolved by the registry load that produced
+        this launch's agents (`settings.disallowChildCallback`). Required, not
+        optional: a new launch path cannot forget to read it and silently
+        hand a child a channel its user turned off. */
+    disallowChildCallback: boolean;
     /** The invoking ctx.modelRegistry, forwarded to the run's second
         resolution source (retry/continue reach here through
         handleRelaunch's JobActionContext). */
@@ -486,7 +505,7 @@ export default async function (
       // Deliberately NOT the tool call's own `signal`: coupling them would
       // abort the job the instant this launching turn ends. Only
       // /subagents cancel and shutdown should abort a background job.
-      run: ({ signal: jobSignal, tracker, transcript, live }) =>
+      run: ({ signal: jobSignal, tracker, transcript, live, callback }) =>
         runSingleTask(input.params, input.agent, tracker, {
           cwd: input.cwd,
           signal: jobSignal,
@@ -514,6 +533,10 @@ export default async function (
           // /subagents steer|followUp can inject into the running session.
           onSessionReady: (session) => live.set(session),
           onSessionGone: () => live.clear(),
+          // The job's own callback channel: the run's questions land there, and
+          // the parent answers them through subagent_job steer|followUp.
+          callbackChannel: callback,
+          disallowChildCallback: input.disallowChildCallback,
           createSession: createSessionOverride,
         }),
     });
@@ -542,7 +565,7 @@ export default async function (
     // runId — those are live work, not relaunch candidates). A relaunch
     // goes through the SAME registry-load path the tool call itself
     // does, trust included, so the agent config resolves identically.
-    const { agents: availableAgents } = await registry.load(ctx.cwd, {
+    const { agents: availableAgents, settings } = await registry.load(ctx.cwd, {
       projectTrusted: ctx.isProjectTrusted?.() === true,
     });
     const candidates = buildRelaunchCandidates(sessionFile, nodeReconcileFs(), activeRunAgents());
@@ -630,6 +653,7 @@ export default async function (
       seedSessionFile,
       hostModelRegistry: ctx.hostModelRegistry,
       parentModel: ctx.parentModel,
+      disallowChildCallback: settings.disallowChildCallback,
     });
     if (candidate.status === "interrupted") {
       // The orphan's child dir is consumed by this launch: one branch
@@ -750,7 +774,7 @@ export default async function (
         // Project-local `.pi/agents` are read only when pi reports the project
         // trusted (ctx.isProjectTrusted); absent — older hosts, test fakes —
         // reads as untrusted, the global agents dir alone.
-        const { agents: availableAgents } = await registry.load(ctx.cwd, {
+        const { agents: availableAgents, settings } = await registry.load(ctx.cwd, {
           projectTrusted: ctx.isProjectTrusted?.() === true,
         });
         const resolved = resolveAgent(params.agent, availableAgents);
@@ -772,6 +796,9 @@ export default async function (
           // …as is the model ref the job views render: the child inherits this
           // session's model when neither the call nor the agent names one.
           parentModel: modelRefOf(ctx.model),
+          // Same load that discovered the agent: its settings decide whether
+          // this child may hold a callback channel.
+          disallowChildCallback: settings.disallowChildCallback,
         });
 
         // The ack records the call's REQUESTED overrides (details.params) so
@@ -820,6 +847,10 @@ export default async function (
   });
 
   pi.registerMessageRenderer(SUBAGENT_RESULT_MESSAGE_TYPE, renderSubagentResultMessage);
+  // The question message is its own custom type, so it needs its own renderer:
+  // an unregistered type falls back to the host's generic rendering, which
+  // would drop the title and the answer hint.
+  pi.registerMessageRenderer(SUBAGENT_QUESTION_MESSAGE_TYPE, renderSubagentQuestionMessage);
 
   pi.registerCommand("subagents", {
     description: "Background subagent jobs; /subagents peek|status|cancel|retry|continue [id], /subagents steer|followUp <id> <message>, /subagents list|clear|session, bare /subagents for help",

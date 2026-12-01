@@ -58,6 +58,39 @@ Body content.
   }
 });
 
+test("load: settings.disallowChildCallback reflects the project settings file", async () => {
+  const agentsDir = makeTmpDir();
+  const cwd = makeTmpDir();
+  const otherCwd = makeTmpDir();
+  const userSettingsPath = path.join(makeTmpDir(), "user-settings.json");
+  try {
+    const projectSettingsPath = path.join(cwd, ".pi", "settings.json");
+    fs.mkdirSync(path.dirname(projectSettingsPath), { recursive: true });
+    fs.writeFileSync(
+      projectSettingsPath,
+      JSON.stringify({ "pi-simple-agents": { disallowChildCallback: true } }),
+      "utf8",
+    );
+
+    const registry = createAgentRegistry({ agentsDir, userSettingsPath });
+    const loaded = await registry.load(cwd);
+
+    assert.deepEqual(loaded.settings, { agentOverrides: {}, disallowChildCallback: true });
+
+    // Same seam, no settings file for this cwd: the default is materialized, so
+    // a consumer reads false and never has to test for undefined.
+    const withoutSettings = await registry.load(otherCwd);
+    assert.deepEqual(withoutSettings.settings, {
+      agentOverrides: {},
+      disallowChildCallback: false,
+    });
+  } finally {
+    fs.rmSync(agentsDir, { recursive: true, force: true });
+    fs.rmSync(cwd, { recursive: true, force: true });
+    fs.rmSync(otherCwd, { recursive: true, force: true });
+  }
+});
+
 test("peek: before any load returns undefined", () => {
   const agentsDir = makeTmpDir();
   const cwd = makeTmpDir();
@@ -194,7 +227,10 @@ test("load: against a nonexistent agentsDir resolves to empty agents", async () 
 
     await assert.doesNotReject(async () => {
       const loaded = await registry.load(cwd);
-      assert.deepEqual(loaded, { agents: [] });
+      assert.deepEqual(loaded, {
+        agents: [],
+        settings: { agentOverrides: {}, disallowChildCallback: false },
+      });
     });
   } finally {
     fs.rmSync(cwd, { recursive: true, force: true });

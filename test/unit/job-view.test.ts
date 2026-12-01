@@ -430,6 +430,18 @@ test("describeInjectResult: injected surfaces the SDK disposition verbatim per v
   );
 });
 
+test("describeInjectResult: answered says the job's pending question was answered, as info, for both verbs", () => {
+  const job = runningJob();
+  assert.deepEqual(
+    describeInjectResult("steer", { kind: "answered", job }),
+    { text: "Answered job S1003's pending question.", level: "info" },
+  );
+  assert.deepEqual(
+    describeInjectResult("followUp", { kind: "answered", job }),
+    { text: "Answered job S1003's pending question.", level: "info" },
+  );
+});
+
 // --- widget: activity word in the running line ---
 
 function jobWithProgress(progressOverrides: Record<string, unknown> = {}, overrides: Partial<JobSnapshot> = {}): JobSnapshot {
@@ -1199,4 +1211,65 @@ test("buildHelpText: the peek line says fullscreen and no longer offers w", () =
 
   assert.match(text, /peek \[id\]\s+live window over one job \(fullscreen; q\/Esc close, Ctrl\+O expand\)/);
   assert.doesNotMatch(text, /w\s+fullscreen/);
+});
+
+// --- the waiting callback question (JobSnapshot.callback) ---
+
+// T38: a pending question blocks the job until someone answers it, so both text
+// views say what is asked and for how long. The list holds one line per job and
+// previews the question; the status view is the detailed one — question whole,
+// plus how to answer it.
+test("buildJobListText/buildJobStatusText: a pending question shows the wait and the question, previewed in the list and whole in the status", () => {
+  const longQuestion = "x".repeat(90);
+  const pending = runningJob({ callback: { asked: 1, answered: 0, pending: { question: longQuestion, askedAt: 1_000 } } });
+
+  // List: the waiting line follows the job's task line, the elapsed comes from
+  // askedAt, and the question is cut at the shared 80-cell preview width.
+  const listLines = buildJobListText([pending], 61_000, theme).split("\n");
+  assert.equal(listLines.at(-1), `  waiting for answer (1m 00s): ${"x".repeat(79)}\u2026`);
+  assert.ok(!listLines.at(-1)!.includes(longQuestion));
+
+  // Status: the same segment with the question complete, then how to answer it.
+  const status = buildJobStatusText(pending, 61_000, theme);
+  assert.ok(status.includes(`waiting for answer (1m 00s): ${longQuestion}`), status);
+  assert.ok(
+    status.split("\n").some((line) => line.includes("subagent_job") && line.includes("steer") && line.includes("S1003")),
+    status,
+  );
+
+  // A multi-line question previews as its first line in the list...
+  const multiline = runningJob({
+    callback: { asked: 2, answered: 1, pending: { question: "may I deploy now?\nsecond line", askedAt: 1_000 } },
+  });
+  assert.ok(buildJobListText([multiline], 61_000, theme).split("\n").includes("  waiting for answer (1m 00s): may I deploy now?"));
+  // ...while the status view shows it whole, second line included.
+  assert.ok(
+    buildJobStatusText(multiline, 61_000, theme).includes("waiting for answer (1m 00s): may I deploy now?\nsecond line"),
+    buildJobStatusText(multiline, 61_000, theme),
+  );
+
+  // Asked and answered: no open question, so neither view carries the line.
+  const answered = runningJob({ callback: { asked: 1, answered: 1 } });
+  assert.doesNotMatch(buildJobListText([answered], 61_000, theme), /waiting for answer/);
+  assert.doesNotMatch(buildJobStatusText(answered, 61_000, theme), /waiting for answer/);
+
+  // Never asked (no callback at all): the same absence.
+  const silent = runningJob();
+  assert.doesNotMatch(buildJobListText([silent], 61_000, theme), /waiting for answer/);
+  assert.doesNotMatch(buildJobStatusText(silent, 61_000, theme), /waiting for answer/);
+});
+
+// T39: the widget holds one line per job and has no room for a question, so the
+// blocking state can only be a tail suffix — and only while a question is open.
+test("buildJobsWidgetLines: an open question appends the '(waiting for answer)' suffix and moves nothing else", () => {
+  const pending = runningJob({ callback: { asked: 1, answered: 0, pending: { question: "may I deploy now?", askedAt: 1_500 } } });
+  const answered = runningJob({ callback: { asked: 1, answered: 1 } });
+  const quiet = "\u25ef S1003 <accent>scout</accent> <dim>waiting</dim> Find all fetch() calls in src/  <dim>1s</dim>";
+
+  // Asked and answered, or never asked: byte-identical to the pre-question line.
+  assert.equal(buildJobsWidgetLines([answered], 2_000, theme)![0], quiet);
+  assert.equal(buildJobsWidgetLines([runningJob()], 2_000, theme)![0], quiet);
+
+  // The suffix is the line's tail: after the elapsed column, never before it.
+  assert.equal(buildJobsWidgetLines([pending], 2_000, theme)![0], `${quiet} (waiting for answer)`);
 });

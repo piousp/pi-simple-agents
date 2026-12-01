@@ -1624,6 +1624,87 @@ A render whose `ui` and `key` both match skips `setWidget`, so a tick or a progr
 changes nothing visible costs no host repaint. `setWidget(undefined)` (the lines are gone, or
 `dispose()`) resets `lastPushed`, so the next refresh pushes again.
 
+### Child callbacks: the question channel (`subagent_callback`)
+
+A child can ask its launcher a question and wait for the answer inside the same run. Four pieces
+carry it: `src/callback-tool.ts` (the tool and the extras verdict), `CallbackChannel` plus the
+`JobRecord.pending` field in `src/background-jobs.ts` (the state and the plumbing),
+`buildChildQuestionMessage` in `src/job-messages.ts` (the message), and the `onQuestion` wiring in
+`extensions/index.ts`.
+
+**The future lives in the registry's `JobRecord`, not in the tool.** `channel.ask(question)` stores
+`{ question, askedAt, resolve }` in `record.pending` and hands back a promise plus `close`; the
+tool only awaits it. The reason is who can end the wait: the answer arrives from `inject()` (the
+`subagent_job` tool and the `/subagents steer|followUp` command), and the cancellation arrives from
+`cancel()`, `cancelAll()` and `finalizeSettle()` — four call sites that hold the record and never
+hold the tool. A promise owned by the tool could not be settled by a cancel, and a question that
+outlived its run would leave the child blocked until its own `timeoutMs` for nothing, so
+`finalizeSettle` and `cancel` both settle the open question as `cancelled`. `record.pending` is
+also what keeps the one-question rule: with it set, a second `ask()` returns `{ ok: false }` and
+the tool turns that into an error, which is what makes one message from the parent an unambiguous
+answer. The counters (`asked`, `answered`) and `pending` surface through
+`JobSnapshot.callback` for the views and for the completion message; a cancelled question counts
+as asked and not answered.
+
+**`inject()` resolves the question before touching the live session.** `steer` and `followUp` share
+one body, and the `record.pending !== null` branch sits after the settled/cancelling guards and
+before the `!record.live` guard: a job whose child is blocked has an answer to deliver, whether or
+not a live-session handle exists yet. The ordering is not a convenience — a steering message
+reaches the model at a turn boundary and never inside a pending tool call, so injecting it would
+leave the child blocked until its timeout and append the text to the session for later; `followUp`
+queues to the end of the run, which a blocked child never reaches. Delivering the message as the
+settlement is therefore the only path that ends the wait, and it is why the branch precedes the
+run-extending path rather than living inside it. The result kind `answered` is what the wiring
+renders, so the caller sees which of the two happened.
+
+**Injection is a `customTools` closure, held by the launching process.** `runSingleTask` builds
+`createSubagentCallbackTool(channel)` and passes it through `RunAgentViaSdkOptions.customTools`,
+which `src/run.ts` forwards to `createAgentSession`. The closure captures the channel of the job
+that launched that child, so the question crosses processes only inside the tool call's own
+result — which is why the channel requires the child to run in-process through the SDK. To be
+precise, `customTools` is `undefined` (never an empty array) when the extras withhold the tool or
+when no channel exists: absence is what both the SDK option and the allowlist merge read as "no
+extras".
+
+**The allowlist merge and the SDK's order.** `resolveChildTools(agent, disallowChildCallback)`
+returns `{ injectCallback, grantJobTool, extraToolNames }` and is resolved on the **effective**
+agent, after `applyInvocationOverride`, so a per-call `tools` override decides the extras too:
+`grantJobTool` follows `subagent` being effectively available (listed in `tools` or no list at all,
+and not denied), and `injectCallback` follows the setting and `disallowedTools`. `src/run.ts`
+builds `tools: agent.tools === undefined ? undefined : [...new Set([...agent.tools, ...extraToolNames])]`
+and passes `excludeTools: agent.disallowedTools` — the SDK applies the allowlist first and excludes
+after, so the merge can never re-add a tool `disallowedTools` denies, and `disallowedTools`
+revokes an extra the merge just added. The merge stays `undefined` for an agent with no `tools`
+list: it already sees the injected tools, and an `undefined` list is not the same thing to the SDK
+as a list of names.
+
+**No `reply` verb on `subagent_job`.** A third inject verb would need its own "is a question
+pending" pre-check, its own guard wording, and its own row in every view and every document, while
+meaning exactly what `steer` already means for a blocked run: put this text in front of it now.
+Keeping the `pending` branch inside `inject()` also keeps the no-question case byte-identical to
+what it was before the feature — the same two verbs, the same SDK call, the same disposition —
+instead of splitting each verb into an answered/unanswered pair the model has to choose between.
+
+**`onQuestion` and throw containment.** The registry dep is optional, and `notifyQuestion` wraps
+the call in `try`/`catch` with `warn(...)`: it runs synchronously inside `ask()`, which runs inside
+the child's tool `execute`, so a throwing handler must neither fail the child's question nor leave
+the record without its `pending` entry. The wiring's `deliverChildQuestion` deliberately has no
+`catch` of its own — the registry already contains the throw and warns with its cause, and a second
+`catch` would only lose that reason. The hook is fired with the snapshot already carrying the
+question, so the message names the job and the agent without a second lookup, and it is delivered
+with `triggerTurn: true` and `deliverAs: "followUp"`: a question nobody is woken for would simply
+expire, and queueing behind an in-flight turn is the same rule the completion message follows.
+
+**The setting is read where the agent is resolved.** `readSettingsFile` materializes
+`disallowChildCallback` as a boolean in every branch, so `SubagentSettings.disallowChildCallback`
+is required and no consumer checks for `undefined`; `loadSettings` ORs the user and project values
+(`user || project`), which makes `true` sticky across levels and lets project settings disable but
+never re-enable. It travels through the same `settingsCache` as `agentOverrides`
+(`CACHE_TTL_MS = 5_000` in `src/agents.ts`), and every launch path reads it from the same
+`registry.load()` result that resolved the agent — `execute()` and `handleRelaunch` alike — so the
+verdict and the agent can never disagree inside one call. A launch after the TTL expires re-reads
+the file, which is the same reload rule every other setting follows.
+
 ## Extension wiring (background jobs)
 
 `extensions/index.ts`'s default export wires all four modules above into the two registered tools,

@@ -66,6 +66,8 @@ subagent agent: "web-scout", task: "Find the latest version of the API docs"
 
 The call answers at once with a job id, and the result arrives later as its own message. Jobs are managed with `/subagents`: [docs/REFERENCE.md](docs/REFERENCE.md#background-jobs) covers the lifecycle, and the next section lists every subcommand.
 
+A subagent can also stop and ask. When a decision needs context only you have, it calls `subagent_callback`, the question arrives as a message of its own, and answering it with `subagent_job` (`steer` or `followUp`) sends that text back into the same run, which then carries on from where it stopped. The wait always ends — the child's own timeout included — so an unanswered question never hangs a job. [docs/REFERENCE.md](docs/REFERENCE.md#answering-a-question-from-a-subagent) has the mechanism, and how to switch the capability off.
+
 A call can override `model`, `tools`, `skills`, `thinking`, `maxTurns` and `timeoutMs` for that run only:
 
 ```

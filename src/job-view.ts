@@ -45,12 +45,27 @@ const WIDGET_PREVIEW_WIDTH = 48;
 // the elapsed-time column (the line's tail) never gets pushed out of view.
 const WIDGET_MODEL_WIDTH = 32;
 
+// An open callback question blocks the job until someone answers it, so every
+// view names it with this one phrase — widget suffix, peek header, list and
+// status — and none of them can drift apart.
+export const WAITING_FOR_ANSWER = "waiting for answer";
+
+type PendingQuestion = { readonly question: string; readonly askedAt: number };
+
+// How long the question has been open is the reader's cue to act, so it rides
+// in the segment's own prefix; each view then appends the question at its own
+// width (the one-line list previews it, the detailed views show it whole).
+function waitingPrefix(pending: PendingQuestion, now: number): string {
+  return `${WAITING_FOR_ANSWER} (${formatElapsed(now - pending.askedAt)}):`;
+}
+
 function unfinishedTaskLine(job: JobSnapshot, now: number, theme: ProgressTheme): string | undefined {
   if (job.progress.done) return undefined;
 
   const cancelling = job.state.status === "cancelling";
   const marker = cancelling ? "\u25cc" : "\u25ef"; // cancelling / running
-  const suffix = cancelling ? " (cancelling)" : "";
+  const waiting = job.callback?.pending !== undefined ? ` (${WAITING_FOR_ANSWER})` : "";
+  const suffix = `${cancelling ? " (cancelling)" : ""}${waiting}`;
   const elapsed = theme.fg("dim", formatElapsed(now - job.startedAt));
 
   const agent = theme.fg("accent", job.task.agent);
@@ -124,8 +139,14 @@ function buildJobListEntry(job: JobSnapshot, now: number, theme: ProgressTheme):
 
   switch (state.status) {
     case "running":
-    case "cancelling":
-      return [...header, buildProgressLine(job.progress, theme)].join("\n");
+    case "cancelling": {
+      // The waiting line follows the task line: the job is alive, what it is
+      // doing is the progress line, and why it is not getting on with it is
+      // the question below.
+      const pending = job.callback?.pending;
+      const waiting = pending ? [`  ${waitingPrefix(pending, now)} ${truncate(firstLine(pending.question))}`] : [];
+      return [...header, buildProgressLine(job.progress, theme), ...waiting].join("\n");
+    }
     case "errored":
       // Infrastructure crash: no run result exists, only the exception message.
       return [...header, `  ${state.error}`].join("\n");
@@ -496,6 +517,12 @@ export function buildJobStatusText(job: JobSnapshot, now: number, theme: Progres
     ...headerBlock(`${job.id} ${job.state.status} \u00b7 ${formatElapsed(now - job.startedAt)}`, job),
     `  ${theme.fg("accent", job.task.agent)} ${theme.fg("dim", `\u00b7 activity: ${activityWord(job.progress)}`)}`,
   ];
+  const pending = job.callback?.pending;
+  if (pending) {
+    // The detailed view: the question whole, and the one line that unblocks it.
+    lines.push(`  ${waitingPrefix(pending, now)} ${pending.question}`);
+    lines.push(`  Answer with the subagent_job tool \u2014 action "steer" and id ${job.id}.`);
+  }
   const history = job.progress.history;
   if (history.length > 0) {
     lines.push(`  tool: ${history[history.length - 1]}`);
@@ -533,7 +560,8 @@ const INJECT_NOTHING_TO: Record<InjectKind, string> = {
 // Mirrors describeCancelResult for steer/followUp: warnings for every guard
 // the registry's inject() can stop at, info for a successful injection — the
 // SDK's "queued" (the model will receive it) vs "handled" (an extension
-// consumed it) disposition surfaced verbatim.
+// consumed it) disposition surfaced verbatim — and info for a message that
+// answered a job's open question instead of being injected.
 export function describeInjectResult(kind: InjectKind, result: InjectResult): { text: string; level: "info" | "warning" } {
   switch (result.kind) {
     case "not-found":
@@ -555,6 +583,10 @@ export function describeInjectResult(kind: InjectKind, result: InjectResult): { 
         text: `Failed to ${kind === "steer" ? "steer" : "follow up on"} job ${result.job.id}: ${result.error}`,
         level: "warning",
       };
+    case "answered":
+      // Both verbs share the wording: what happened is an answer to the job's
+      // question, and which verb carried it changes nothing for the user.
+      return { text: `Answered job ${result.job.id}'s pending question.`, level: "info" };
     case "injected":
       if (kind === "steer") {
         return {

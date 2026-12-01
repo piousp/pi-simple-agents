@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.7.0
+
+- New: `subagent_callback`, a tool every launch injects into the child session: the child asks the agent that launched it a question and waits for the answer as that tool call's result, inside the same run. Its `timeoutMs` (default 5 minutes) is its own bound, and the wait also ends on cancel, on abort, or on the job settling; a cancelled question is settled as cancelled, never left open.
+- Behavior change: `subagent_job` `steer` and `followUp` against a job with a pending question deliver the message to the child as that question's answer instead of injecting it into the live session or queueing it; the result reports the case as `answered`. With no question pending, both verbs behave exactly as before.
+- New: the launch grants `subagent_job` to the agents that can actually launch subagents (`subagent` listed in `tools` and not denied), with `disallowedTools: subagent_job` as the escape.
+- New: `pi-simple-agents.disallowChildCallback` in `settings.json` withholds `subagent_callback` from every child of the session (boolean, default `false`, OR-ed between user and project), and `disallowedTools: subagent_callback` withholds it per agent.
+- New: a job waiting on a question shows `waiting for answer` in the widget, `/subagents list`, `/subagents status` and the `/subagents peek` header, and its completion message reports `Questions to its caller: N asked, M answered.`
+
 ## 1.6.0
 
 - New: agents defined in `<project>/.pi/agents` are discovered (nearest directory first, project over user) when the project is trusted.

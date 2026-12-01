@@ -8,7 +8,7 @@ import {
 } from "@earendil-works/pi-tui";
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { isActive, isSettled, type JobSnapshot, type JobState } from "./background-jobs.ts";
-import { buildFinishedTaskLine, formatElapsed, formatToolDuration } from "./job-view.ts";
+import { buildFinishedTaskLine, formatElapsed, formatToolDuration, WAITING_FOR_ANSWER } from "./job-view.ts";
 import { firstLine } from "./text-utils.ts";
 import type { HistoryPage, SessionHistory } from "./session-history.ts";
 import type { TranscriptEntry, TranscriptState } from "./transcript.ts";
@@ -61,12 +61,12 @@ function statusColor(status: JobState["status"]): "accent" | "success" | "error"
   return "accent"; // running / cancelling
 }
 
-// Header: "<id> <agent> <status> · <elapsed>[ · <usage>]". Usage comes from
-// the live progress snapshot, so a running job shows tokens spent so far. The
-// model ref is NOT a header segment: it gets its own line right below (see
-// modelLine in src/job-view.ts), so a narrow terminal never trades the
-// status/elapsed/usage columns away for it.
-function buildHeader(job: JobSnapshot, now: number, theme: PeekTheme): string {
+// Header: "<id> <agent> <status> · <elapsed>[ · waiting for answer][ · <usage>]".
+// Usage comes from the live progress snapshot, so a running job shows tokens
+// spent so far. The model ref is NOT a header segment: it gets its own line
+// right below (see modelLine in src/job-view.ts), so a narrow terminal never
+// trades the status/elapsed/usage columns away for it.
+export function buildHeader(job: JobSnapshot, now: number, theme: PeekTheme): string {
   // Settled jobs freeze the elapsed clock at settle time (the same rule
   // buildJobListEntry applies in src/job-view.ts): re-opening one no longer
   // recomputes elapsed from `now`.
@@ -77,6 +77,7 @@ function buildHeader(job: JobSnapshot, now: number, theme: PeekTheme): string {
     theme.fg(statusColor(job.state.status), job.state.status),
     `\u00b7 ${formatElapsed(elapsedUntil - job.startedAt)}`,
   ];
+  if (job.callback?.pending) parts.push(`\u00b7 ${WAITING_FOR_ANSWER}`);
   if (job.progress.usage) parts.push(`\u00b7 ${theme.fg("dim", formatRunUsage(job.progress.usage))}`);
   return parts.join(" ");
 }

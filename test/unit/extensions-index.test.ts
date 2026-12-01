@@ -16,6 +16,8 @@ import { SUBAGENT_JOB_TOOL_NAME } from "../../src/extension-binding.ts";
 import { SUBAGENT_JOB_DESCRIPTION } from "../../src/tool-description.ts";
 import { buildSubagentResultText } from "../../src/render-result.ts";
 import { childSessionDir } from "../../src/subagent-session.ts";
+import { SUBAGENT_QUESTION_MESSAGE_TYPE, SUBAGENT_RESULT_MESSAGE_TYPE } from "../../src/job-messages.ts";
+import { renderSubagentQuestionMessage } from "../../src/render-extensions.ts";
 import type { SessionHistory } from "../../src/session-history.ts";
 import type { AgentConfig } from "../../src/agents.ts";
 import type { AgentRegistryPaths } from "../../src/agent-registry.ts";
@@ -1134,6 +1136,16 @@ async function waitUntil(predicate: () => boolean, timeoutMs = 4000): Promise<vo
     if (Date.now() - start > timeoutMs) throw new Error("waitUntil timed out");
     await new Promise((r) => setTimeout(r, 5));
   }
+}
+
+// The completion messages (one per settled job) among everything pi.sendMessage
+// received: the same channel now also carries subagent-question messages, so
+// tests that look for a settlement select by customType and job id.
+function completionMessagesOf(pi: ReturnType<typeof makeFakePi>, jobId: string) {
+  return pi.sentMessages.filter((sent) => {
+    const message = sent.message as { customType?: string; details?: { jobId?: string } };
+    return message.customType === SUBAGENT_RESULT_MESSAGE_TYPE && message.details?.jobId === jobId;
+  });
 }
 
 test("execute(): happy path returns the ack immediately, without waiting for the job; the job later delivers via pi.sendMessage", async (t) => {
@@ -2682,7 +2694,10 @@ test("wiring: /subagents retry with recorded params reconstructs them, re-valida
   assert.deepEqual(requested, [{ provider: "zprov", modelId: "zmodel-rec" }]);
   assert.deepEqual(launches[0].sessionOptions.model, { resolvedRef: "zprov/zmodel-rec" });
   assert.equal(launches[0].sessionOptions.thinkingLevel, "high");
-  assert.deepEqual(launches[0].sessionOptions.tools, ["subagent"]);
+  // …plus the names runSingleTask's child-tool extras grant this child: the
+  // recorded whitelist arrives first, then the injected callback tool and the
+  // job tool (src/callback-tool.ts).
+  assert.deepEqual(launches[0].sessionOptions.tools, ["subagent", "subagent_callback", "subagent_job"]);
   // Recorded maxTurns smoke: the extra session subscription is the turn
   // counter, which resolveMaxTurns only installs for a resolved maxTurns —
   // its counter starts at zero in the fresh (forked or new) session, so the
@@ -3308,4 +3323,279 @@ test("wiring: /subagents retry resolves a project agent when the invoking contex
   assert.equal(launches.length, 1);
   assert.equal(launches[0].promptArgs.at(-1), "do the project thing");
   await waitUntil(() => pi.sentMessages.length > 0); // the relaunched job settled
+});
+
+// --- the callback channel reaches the child session as a tool (plumbing) ---
+
+// One extra agent file in the hermetic fixture's user agents dir: these tests
+// need an agent with its own `tools:` allowlist and, for the denylist cases,
+// its own `disallowedTools:`. Written before extensionFactory runs, because the
+// entry's setup registry.load is what discovers them.
+function writeFixtureAgent(fixture: { paths: AgentRegistryPaths }, name: string, frontmatter: readonly string[]): void {
+  fs.writeFileSync(path.join(fixture.paths.agentsDir, `${name}.md`), `---\n${frontmatter.join("\n")}\n---\n`, "utf8");
+}
+
+// T34: the job registry's callback channel (io.callback) travels all the way
+// into the child session's toolset. Captured through the createSessionOverride
+// seam, which sees exactly the options the SDK session is created with.
+test("subagent tool: a launch hands the child the callback tool and enables its name in the allowlist", async (t) => {
+  const fixture = makeAgentFixture(t);
+  // `subagent` is a package tool, so an allowlist of it alone needs no
+  // registration grace window in the fake session (no 10s wait).
+  writeFixtureAgent(fixture, "wiring-callback", [
+    "name: wiring-callback",
+    "description: fixture agent with its own tool allowlist",
+    "tools: [subagent]",
+  ]);
+  const pi = makeFakePi();
+  const { launches, createSession } = relaunchLaunchCapture();
+  await extensionFactory(pi as unknown as ExtensionAPI, undefined, createSession, fixture.paths);
+
+  const result = await pi.tool.execute(
+    "call-callback-inject",
+    { agent: "wiring-callback", task: "ask me something" },
+    undefined,
+    undefined,
+    fakeExecuteCtx({ cwd: fixture.cwd }),
+  );
+  assert.equal(result.isError, false);
+
+  await waitUntil(() => launches.length > 0);
+  const options = launches[0].sessionOptions as { customTools?: Array<{ name: string }>; tools?: string[] };
+  assert.deepEqual((options.customTools ?? []).map((tool) => tool.name), ["subagent_callback"]);
+  const allowlist = options.tools ?? [];
+  assert.ok(allowlist.includes("subagent_callback"), `the injected tool must be enabled for the model: ${JSON.stringify(allowlist)}`);
+
+  await waitUntil(() => pi.sentMessages.length > 0); // the job settled: nothing left pending
+});
+
+// T35: the user's settings kill switch. `disallowChildCallback` is read at the
+// registry load the launch already performs; a child never gets a channel its
+// user turned off.
+test("subagent tool: settings disallowChildCallback withholds the callback tool from the child", async (t) => {
+  const fixture = makeAgentFixture(t);
+  writeFixtureAgent(fixture, "wiring-callback", [
+    "name: wiring-callback",
+    "description: fixture agent with its own tool allowlist",
+    "tools: [subagent]",
+  ]);
+  fs.writeFileSync(fixture.paths.userSettingsPath, JSON.stringify({ "pi-simple-agents": { disallowChildCallback: true } }), "utf8");
+  const pi = makeFakePi();
+  const { launches, createSession } = relaunchLaunchCapture();
+  await extensionFactory(pi as unknown as ExtensionAPI, undefined, createSession, fixture.paths);
+
+  await pi.tool.execute(
+    "call-callback-denied-by-settings",
+    { agent: "wiring-callback", task: "ask me something" },
+    undefined,
+    undefined,
+    fakeExecuteCtx({ cwd: fixture.cwd }),
+  );
+
+  await waitUntil(() => launches.length > 0);
+  const options = launches[0].sessionOptions as { customTools?: Array<{ name: string }>; tools?: string[] };
+  assert.equal(options.customTools, undefined);
+  const allowlist = options.tools ?? [];
+  assert.ok(!allowlist.includes("subagent_callback"), `the withheld tool must not be enabled: ${JSON.stringify(allowlist)}`);
+
+  await waitUntil(() => pi.sentMessages.length > 0); // the job settled: nothing left pending
+});
+
+// T36: the agent's own denylist takes the extras back. Both names the launch
+// grants are opt-out per agent — the callback tool on its own, and (by
+// disallowing `subagent`) the job tool the child would otherwise reach.
+test("subagent tool: the agent's denylist can revoke the callback tool, and revoking subagent withholds the job tool", async (t) => {
+  const fixture = makeAgentFixture(t);
+  writeFixtureAgent(fixture, "wiring-deny-callback", [
+    "name: wiring-deny-callback",
+    "description: fixture agent that refuses the callback tool",
+    "tools: [subagent]",
+    "disallowedTools: [subagent_callback]",
+  ]);
+  writeFixtureAgent(fixture, "wiring-deny-subagent", [
+    "name: wiring-deny-subagent",
+    "description: fixture agent that refuses delegation",
+    "tools: [subagent]",
+    "disallowedTools: [subagent]",
+  ]);
+  const pi = makeFakePi();
+  const { launches, createSession } = relaunchLaunchCapture();
+  await extensionFactory(pi as unknown as ExtensionAPI, undefined, createSession, fixture.paths);
+
+  for (const agent of ["wiring-deny-callback", "wiring-deny-subagent"]) {
+    await pi.tool.execute(`call-${agent}`, { agent, task: "ask me something" }, undefined, undefined, fakeExecuteCtx({ cwd: fixture.cwd }));
+  }
+
+  await waitUntil(() => launches.length === 2);
+  const [denyCallback, denySubagent] = launches.map(
+    (launch) => launch.sessionOptions as { customTools?: Array<{ name: string }>; tools?: string[] },
+  );
+
+  // Callback denied: nothing to inject, and its name never joins the allowlist
+  // (the job tool is a separate grant, so it stays: only the callback is
+  // refused).
+  assert.equal(denyCallback.customTools, undefined);
+  assert.deepEqual(denyCallback.tools, ["subagent", "subagent_job"]);
+
+  // `subagent` denied: the child keeps the callback channel but loses the job
+  // tool it would reach the parent's registry with.
+  assert.deepEqual((denySubagent.customTools ?? []).map((tool) => tool.name), ["subagent_callback"]);
+  assert.deepEqual(denySubagent.tools, ["subagent", "subagent_callback"]);
+
+  await waitUntil(() => pi.sentMessages.length === 2); // both jobs settled: nothing left pending
+});
+
+// T37: the vertical slice of this step — a question asked through the injected
+// tool, answered by the parent's REAL steer path (subagent_job), and the run
+// settling completed. The channel carries question and answer, and the answer
+// becomes the text the coordinator sends; the settlement itself is still
+// delivered by the completion message, which now arrives after the question's
+// own message (see T47) rather than as the first thing sent. The fake session's
+// prompt is what blocks on the answer, so it resolves by itself once the job is
+// steered — no promise or timer outlives this test.
+test("subagent tool: the injected callback's question is answered through the real subagent_job steer, and the run completes", async (t) => {
+  const fixture = makeAgentFixture(t);
+  writeFixtureAgent(fixture, "wiring-callback", [
+    "name: wiring-callback",
+    "description: fixture agent with its own tool allowlist",
+    "tools: [subagent]",
+  ]);
+  const pi = makeFakePi();
+  let promptStarted = false;
+  let callbackResult: { content: Array<{ type: string; text: string }> } | undefined;
+  const createSession = async (options: Record<string, unknown>) => {
+    const customTools = (options.customTools ?? []) as Array<{ name: string; execute: (id: string, params: unknown, signal: unknown) => Promise<{ content: Array<{ type: string; text: string }> }> }>;
+    const session = {
+      getAllTools: () => [],
+      bindExtensions: async () => {},
+      extensionRunner: { hasHandlers: () => false, emit: async () => {} },
+      subscribe: () => () => {},
+      prompt: async () => {
+        // Both statements run in one synchronous block: by the time the poll
+        // below sees the flag, the tool has already registered its question.
+        promptStarted = true;
+        callbackResult = await customTools[0].execute("callback-call-1", { question: "may I deploy now?" }, undefined);
+      },
+      getLastAssistantText: () => "asked and answered",
+      getContextUsage: () => undefined,
+      dispose: () => {},
+      abort: () => {},
+    };
+    return { session: session as any };
+  };
+  await extensionFactory(pi as unknown as ExtensionAPI, undefined, createSession, fixture.paths);
+
+  const ctx = fakeExecuteCtx({ cwd: fixture.cwd });
+  const launched = await pi.tool.execute("call-callback-vertical", { agent: "wiring-callback", task: "ask me first" }, undefined, undefined, ctx);
+  const jobId = (launched.details as { jobId: string }).jobId;
+
+  await waitUntil(() => promptStarted);
+  const answer = await pi.tools.get(SUBAGENT_JOB_TOOL_NAME)!.execute(
+    "steer-call-1",
+    { action: "steer", id: jobId, message: "yes, deploy after 18:00" },
+    undefined,
+    undefined,
+    fakeExecuteCtx({ cwd: fixture.cwd }),
+  );
+  // The message became the question's answer, not a steering injection: that
+  // is the registry's pending-question branch, reached through the real tool.
+  assert.equal(answer.content[0].text, `Answered job ${jobId}'s pending question.`);
+
+  await waitUntil(() => completionMessagesOf(pi, jobId).length > 0); // the run settled and delivered
+  assert.equal(callbackResult?.content[0].text, "yes, deploy after 18:00");
+  // Selected by type, not by position: the question's own message was sent
+  // before the settlement, so index 0 is no longer the completion message.
+  const sent = completionMessagesOf(pi, jobId)[0].message as { details: { status: string } };
+  assert.equal(sent.details.status, "completed");
+});
+
+// T47: the coordinator is woken when a child opens a question. Exactly one
+// `subagent-question` message per open question, carrying the question and the
+// wake-up delivery options — and a job whose child never asks sends none. The
+// asking job's prompt returns whatever answer its question gets, so steering it
+// through the real subagent_job tool settles the run by itself: no promise or
+// timer outlives this test (the t.after cancel is the red-path safety net, when
+// the assertion throws while the question is still open).
+test("wiring: a child's open question delivers exactly one subagent-question message; a job that never asks delivers none", async (t) => {
+  const fixture = makeAgentFixture(t);
+  writeFixtureAgent(fixture, "wiring-callback", [
+    "name: wiring-callback",
+    "description: fixture agent with its own tool allowlist",
+    "tools: [subagent]",
+  ]);
+  const pi = makeFakePi();
+  let asked = 0;
+  let launches = 0;
+  const createSession = async (options: Record<string, unknown>) => {
+    const customTools = (options.customTools ?? []) as Array<{
+      name: string;
+      execute: (id: string, params: unknown, signal: unknown) => Promise<{ content: Array<{ type: string; text: string }> }>;
+    }>;
+    // First launch asks (the callback tool is injected into it); every later
+    // one is a plain session that answers its prompt at once and never asks.
+    if (launches++ > 0) return { session: fakeAgentSession("never asked") as any };
+    const { session } = hangingStreamingSession();
+    (session as any).prompt = async () => {
+      asked += 1;
+      await customTools[0].execute("callback-call-1", { question: "may I deploy now?" }, undefined);
+    };
+    return { session };
+  };
+  await extensionFactory(pi as unknown as ExtensionAPI, undefined, createSession, fixture.paths);
+
+  const ctx = fakeExecuteCtx({ cwd: fixture.cwd });
+  const launched = await pi.tool.execute("call-question-wiring", { agent: "wiring-callback", task: "ask me first" }, undefined, undefined, ctx);
+  const jobId = (launched.details as { jobId: string }).jobId;
+  t.after(async () => {
+    await pi.commands.get("subagents")!.handler(`cancel ${jobId}`, fakeCommandCtx());
+    await waitUntil(() => completionMessagesOf(pi, jobId).length > 0);
+  });
+
+  const questionMessages = () => pi.sentMessages.filter(
+    (sent) => (sent.message as { customType?: string }).customType === SUBAGENT_QUESTION_MESSAGE_TYPE,
+  );
+
+  await waitUntil(() => asked === 1);
+  const opened = questionMessages();
+  assert.equal(
+    opened.length,
+    1,
+    `one subagent-question message per open question: ${JSON.stringify(pi.sentMessages.map((s) => (s.message as { customType?: string }).customType))}`,
+  );
+  const payload = opened[0].message as { customType: string; content: string; details: { jobId: string; question: string } };
+  assert.equal(payload.customType, "subagent-question");
+  assert.match(payload.content, /may I deploy now\?/);
+  assert.equal(payload.details.jobId, jobId);
+  assert.equal(payload.details.question, "may I deploy now?");
+  assert.deepEqual(opened[0].options, { triggerTurn: true, deliverAs: "followUp" });
+
+  // The message is answerable as promised: the real tool turns it into the
+  // answer the waiting child receives.
+  const answer = await pi.tools.get(SUBAGENT_JOB_TOOL_NAME)!.execute(
+    "steer-call-question",
+    { action: "steer", id: jobId, message: "yes, deploy after 18:00" },
+    undefined,
+    undefined,
+    fakeExecuteCtx({ cwd: fixture.cwd }),
+  );
+  assert.equal(answer.content[0].text, `Answered job ${jobId}'s pending question.`);
+
+  // A job whose child never asks contributes nothing to the channel.
+  const quiet = await pi.tool.execute("call-no-question", { agent: "scout", task: "no questions please" }, undefined, undefined, ctx);
+  const quietId = (quiet.details as { jobId: string }).jobId;
+  await waitUntil(() => completionMessagesOf(pi, quietId).length > 0);
+  assert.equal(questionMessages().length, 1, "a job whose child never asks delivers no question message");
+});
+
+// T48: the question message gets a renderer of its own, registered for its own
+// custom type. The registered function must be the one src/render-extensions.ts
+// exports: a session that persisted a subagent-question message renders through
+// the shipped component, not a copy that could drift from it.
+test("wiring: the subagent-question message renderer is registered for its own custom type", async () => {
+  const pi = makeFakePi();
+  await extensionFactory(pi as unknown as ExtensionAPI);
+
+  const registered = pi.messageRenderers.get(SUBAGENT_QUESTION_MESSAGE_TYPE);
+  assert.ok(registered, `a renderer must be registered for ${SUBAGENT_QUESTION_MESSAGE_TYPE}`);
+  assert.equal(registered, renderSubagentQuestionMessage);
 });

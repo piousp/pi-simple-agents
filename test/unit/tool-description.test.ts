@@ -57,6 +57,16 @@ test("SUBAGENT_BASE_DESCRIPTION: retry/continue relaunch recorded params when pe
   assert.doesNotMatch(SUBAGENT_BASE_DESCRIPTION, /never retry or continue/i);
 });
 
+// A child can ask its launcher a question; the launcher's tool description is
+// where the model learns that, since the tool it calls (`subagent`) is the
+// same one that starts the run.
+test("SUBAGENT_BASE_DESCRIPTION: says a subagent can ask a question with subagent_callback, answered through subagent_job", () => {
+  assert.match(SUBAGENT_BASE_DESCRIPTION, /subagent_callback/);
+  assert.match(SUBAGENT_BASE_DESCRIPTION, /ask/i);
+  assert.match(SUBAGENT_BASE_DESCRIPTION, /question/i);
+  assert.match(SUBAGENT_BASE_DESCRIPTION, /`subagent_job`/);
+});
+
 // The job tool's own description is what the model reads when it decides
 // between a read-only look and an intervention.
 test("SUBAGENT_JOB_DESCRIPTION: names all seven actions and the unlimited-intervention rule", () => {
@@ -69,6 +79,14 @@ test("SUBAGENT_JOB_DESCRIPTION: names all seven actions and the unlimited-interv
   // The retired cap and the refusal sentence are gone.
   assert.doesNotMatch(SUBAGENT_JOB_DESCRIPTION, /once per job/i);
   assert.doesNotMatch(SUBAGENT_JOB_DESCRIPTION, /refused/i);
+});
+
+// steer/followUp behave differently against a job that is waiting on a
+// question, and the model only knows it from this description.
+test("SUBAGENT_JOB_DESCRIPTION: says steer and followUp answer a waiting subagent_callback question instead of injecting", () => {
+  assert.match(SUBAGENT_JOB_DESCRIPTION, /subagent_callback/);
+  assert.match(SUBAGENT_JOB_DESCRIPTION, /question/i);
+  assert.match(SUBAGENT_JOB_DESCRIPTION, /answer/i);
 });
 
 test("buildSubagentToolDescription: single agent appends an available-agents section", () => {

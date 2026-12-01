@@ -2,7 +2,7 @@ import type { AgentConfig } from "./agents.ts";
 import type { AgentToolResult, MessageRenderer, Theme, ToolRenderResultOptions } from "@earendil-works/pi-coding-agent";
 import { Text, MouseRegion, Box, type Component } from "@earendil-works/pi-tui";
 import type { JobTask } from "./background-jobs.ts";
-import type { SubagentJobMessageDetails } from "./job-messages.ts";
+import type { SubagentJobMessageDetails, SubagentQuestionMessageDetails } from "./job-messages.ts";
 import type { InvocationOverride } from "./overrides.ts";
 import { buildSubagentCallText, type SubagentCallArgs } from "./render-call.ts";
 import { buildSubagentResultText } from "./render-result.ts";
@@ -156,4 +156,23 @@ export const renderSubagentResultMessage: MessageRenderer<SubagentJobMessageDeta
       return { handled: true };
     },
   );
+};
+
+// Renders the message a background job's child sends through the callback
+// channel: an open question, not a result. Deliberately without the expansion
+// state, Box and MouseRegion renderSubagentResultMessage carries — its body is
+// one question plus the line that says how to answer, both short enough that a
+// collapsed/expanded split would have nothing to reveal. The title keeps the
+// same toolTitle styling so the two subagent messages read as one family.
+export const renderSubagentQuestionMessage: MessageRenderer<SubagentQuestionMessageDetails> = (message, _options, theme) => {
+  const details = message.details;
+  const who = details?.task?.agent ?? "subagent";
+  const job = details?.jobId ? ` \u00b7 job ${details.jobId}` : "";
+  const title = `${theme.fg("toolTitle", theme.bold(`subagent ${who} asks`))}${theme.fg("dim", job)}`;
+  // Persisted messages from earlier builds may carry no details (the same
+  // tolerance renderSubagentResultMessage keeps); the raw content is then the
+  // only copy of the question there is.
+  const question = details?.question ?? (typeof message.content === "string" ? message.content : "");
+  const hint = theme.fg("dim", `reply with subagent_job steer${details?.jobId ? ` (id ${details.jobId})` : ""} \u2014 or let it time out`);
+  return new Text(`${title}\n${question}\n${hint}`, 0, 0);
 };

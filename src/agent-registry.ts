@@ -13,6 +13,9 @@ import {
 export interface LoadedAgents {
   /** Overrides already applied. Treat as immutable. */
   agents: readonly AgentConfig[];
+  /** The settings this load resolved for `cwd`, project file included. Treat
+      as immutable. */
+  readonly settings: SubagentSettings;
 }
 
 export interface AgentRegistryLoadOptions {
@@ -73,7 +76,7 @@ export function createAgentRegistry(paths: AgentRegistryPaths): AgentRegistry {
 
     const agents = applyOverrides(discovered, settings.agentOverrides);
 
-    const result: LoadedAgents = { agents };
+    const result: LoadedAgents = { agents, settings };
     snapshots.set(cwd, result);
     return result;
   }

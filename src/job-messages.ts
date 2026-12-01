@@ -61,6 +61,10 @@ interface SubagentJobMessageDetailsBase {
   runId: string;
   task: JobTask;
   isError: boolean;
+  /** The job's callback question counters, for a job that asked at least one.
+      Absent — not present-but-undefined — when it asked none, the same
+      presence rule as params in buildSubagentAckResult. */
+  questions?: { asked: number; answered: number };
 }
 
 // Status-keyed discriminated union over SettledJob["state"]["status"]:
@@ -121,6 +125,17 @@ const DELIVERY_OPTIONS_BY_STATUS: Record<SettledJob["state"]["status"], Subagent
   errored: { triggerTurn: true, deliverAs: "followUp" },
 };
 
+// The job's question history, as the completion message reports it: the two
+// lifetime counters of JobSnapshot.callback, which the registry only populates
+// once a job has asked something. Undefined keeps the key out of details
+// entirely, so a job that never asked is byte-identical to the pre-callback
+// message.
+function askedQuestions(job: SettledJob): { asked: number; answered: number } | undefined {
+  const callback = job.callback;
+  if (callback === undefined || callback.asked === 0) return undefined;
+  return { asked: callback.asked, answered: callback.answered };
+}
+
 // Builds the message injected back into the conversation when a background
 // job settles (via pi.sendMessage), plus the delivery options above. Does
 // not go through buildSubagentToolResult: that function's full tool-result
@@ -167,5 +182,66 @@ export function buildJobCompletionMessage(job: SettledJob): { message: SubagentJ
     };
   }
 
+  // How the job's questions ended is part of the settlement, not of the run's
+  // output: the line closes the text, and the counters ride in details so a
+  // consumer that only has the message can still report them.
+  const questions = askedQuestions(job);
+  if (questions) {
+    content += `\n\nQuestions to its caller: ${questions.asked} asked, ${questions.answered} answered.`;
+    details.questions = questions;
+  }
+
   return { message: { customType: SUBAGENT_RESULT_MESSAGE_TYPE, content, display: true, details }, options };
+}
+
+export const SUBAGENT_QUESTION_MESSAGE_TYPE = "subagent-question";
+
+export interface SubagentQuestionMessageDetails {
+  jobId: string;
+  runId: string;
+  task: JobTask;
+  question: string;
+}
+
+export interface SubagentQuestionMessage {
+  customType: typeof SUBAGENT_QUESTION_MESSAGE_TYPE;
+  content: string;
+  display: true;
+  details: SubagentQuestionMessageDetails;
+}
+
+// Builds the message injected into the parent's conversation when a job's child
+// opens a question (the registry's onQuestion hook, wired in
+// extensions/index.ts). Three parts, in order: which child is blocked, the
+// question verbatim (the coordinator must answer without scrolling back
+// through the job's transcript), and how to answer.
+//
+// The options are a fresh object per call for the same reason
+// DELIVERY_OPTIONS_BY_STATUS is copied in buildJobCompletionMessage: it is
+// handed to pi.sendMessage and belongs to the host from then on. triggerTurn
+// is the point of the message — a question nobody is woken for would just
+// expire — and followUp queues behind an in-flight turn instead of interrupting
+// it, exactly like the completion message.
+export function buildChildQuestionMessage(
+  job: JobSnapshot,
+  question: string,
+): { message: SubagentQuestionMessage; options: { triggerTurn: true; deliverAs: "followUp" } } {
+  const header = `Subagent job ${job.id} (${job.task.agent}) is waiting for an answer:`;
+  // The instruction names both actions because either one reaches the open
+  // question: the registry answers it with the injected message, and only when
+  // no question is pending does the message become a plain steer/followUp.
+  const instruction =
+    `Answer with the subagent_job tool \u2014 action "steer" (or "followUp") and id ${job.id} \u2014 ` +
+    "and what you send is delivered to the child as the answer to its question. " +
+    "If no answer is needed, do nothing: the question expires on its own timeout.";
+
+  return {
+    message: {
+      customType: SUBAGENT_QUESTION_MESSAGE_TYPE,
+      content: [header, question, instruction].join("\n\n"),
+      display: true,
+      details: { jobId: job.id, runId: job.runId, task: job.task, question },
+    },
+    options: { triggerTurn: true, deliverAs: "followUp" },
+  };
 }
