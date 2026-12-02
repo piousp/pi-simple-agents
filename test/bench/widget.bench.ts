@@ -1,17 +1,18 @@
 // Run: node --experimental-strip-types test/bench/widget.bench.ts
 import { createJobWidget, type JobWidgetUi } from "../../src/job-widget.ts";
-import type { JobSnapshot } from "../../src/background-jobs.ts";
+import type { JobNode } from "../../src/job-tree.ts";
 
 const ITER = Number(process.env.BENCH_ITER ?? 200);
 const EVENTS = 100;
 const SPAN_MS = 5000;
 
-const makeJob = (event: number): JobSnapshot => ({
+const makeJob = (event: number): JobNode => ({
   id: "S1",
   runId: "r1",
   startedAt: 0,
+  level: 1,
   task: { agent: "scout", task: "bench" },
-  progress: { agent: "scout", runningTools: [], history: [], done: false, usage: { input: event, output: event, cacheRead: 0, cacheWrite: 0, cost: 0 } } as unknown as JobSnapshot["progress"],
+  progress: { agent: "scout", runningTools: [], history: [], done: false, usage: { input: event, output: event, cacheRead: 0, cacheWrite: 0, cost: 0 } } as unknown as JobNode["progress"],
   state: { status: "running" },
 });
 

@@ -48,6 +48,17 @@ test("SKILL.md body has fewer than 500 lines", () => {
   assert.ok(lineCount < 500, `expected body to have < 500 lines, got ${lineCount}`);
 });
 
+// A run can stop and ask its launcher. This skill is where the model reads how the
+// question arrives, how to answer it, and how the capability is switched off.
+test("SKILL.md documents answering a subagent's question with subagent_job and how to turn the callback off", () => {
+  const content = fs.readFileSync(skillPath, "utf8");
+
+  assert.match(content, /## Answering a subagent's question/);
+  assert.match(content, /subagent_callback/);
+  assert.match(content, /subagent_job/);
+  assert.match(content, /disallowChildCallback/);
+});
+
 test("package.json declares pi.skills including ./skills", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"));
 

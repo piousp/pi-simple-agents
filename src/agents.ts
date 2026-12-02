@@ -302,6 +302,10 @@ function mergeOverrides(base: AgentOverrides, top: AgentOverrides): AgentOverrid
 
 export interface SubagentSettings {
   agentOverrides: AgentOverrides;
+  /** Whether the `subagent_callback` tool is withheld from child sessions.
+      Required, never optional: readSettingsFile materializes the default here,
+      so every consumer reads a boolean instead of checking for undefined. */
+  disallowChildCallback: boolean;
 }
 
 async function readSettingsFile(settingsPath: string): Promise<SubagentSettings> {
@@ -309,7 +313,7 @@ async function readSettingsFile(settingsPath: string): Promise<SubagentSettings>
   try {
     raw = await fsPromises.readFile(settingsPath, "utf8");
   } catch {
-    return { agentOverrides: {} };
+    return { agentOverrides: {}, disallowChildCallback: false };
   }
 
   try {
@@ -321,12 +325,21 @@ async function readSettingsFile(settingsPath: string): Promise<SubagentSettings>
         `${WARN_PREFIX}"subagents" key in ${settingsPath} is deprecated; use "pi-simple-agents" instead`,
       );
     }
+    const declaredDisallowChildCallback = primary?.disallowChildCallback ?? legacy?.disallowChildCallback;
+    let disallowChildCallback = false;
+    if (typeof declaredDisallowChildCallback === "boolean") {
+      disallowChildCallback = declaredDisallowChildCallback;
+    } else if (declaredDisallowChildCallback !== undefined) {
+      console.warn(
+        `${WARN_PREFIX}"disallowChildCallback" in ${settingsPath} is not a boolean; reading false`,
+      );
+    }
     const agentOverrides = primary?.agentOverrides ?? legacy?.agentOverrides;
     if (agentOverrides !== undefined && !isPlainObject(agentOverrides)) {
       console.warn(
         `${WARN_PREFIX}"agentOverrides" in ${settingsPath} is not an object; ignoring it`,
       );
-      return { agentOverrides: {} };
+      return { agentOverrides: {}, disallowChildCallback };
     }
     // Each entry is validated (typed, whitelisted) here at load, so the
     // merged partials are always well-typed before they reach AgentConfig.
@@ -336,10 +349,11 @@ async function readSettingsFile(settingsPath: string): Promise<SubagentSettings>
     }
     return {
       agentOverrides: validated,
+      disallowChildCallback,
     };
   } catch {
     console.warn(`${WARN_PREFIX}failed to parse settings file ${settingsPath}`);
-    return { agentOverrides: {} };
+    return { agentOverrides: {}, disallowChildCallback: false };
   }
 }
 
@@ -359,6 +373,7 @@ export function loadSettings(
     const project = await readSettingsFile(projectSettingsPath);
     return {
       agentOverrides: mergeOverrides(user.agentOverrides, project.agentOverrides),
+      disallowChildCallback: user.disallowChildCallback || project.disallowChildCallback,
     };
   });
 }

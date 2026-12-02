@@ -62,7 +62,10 @@ is by design.
 What each one does:
 
 - `status` and `list` are read-only, always allowed, and change nothing. Bare `status` picks the
-  single active job, or the newest settled one.
+  single active job, or the newest settled one. `list` also carries the jobs your subagents
+  launched, nested under the job that started each one. Those are listed, not commandable: an
+  action on one of their ids answers like an unknown id in this session does, so leave them to the
+  session that owns them.
 - `cancel` stops a running job. Files already written and commands already fired stay as they
   are.
 - `steer` injects into the run's live session after its current tool calls, so the agent reads it
@@ -105,6 +108,45 @@ relaunching again.
 Both re-apply the original call's recorded overrides when the launch acknowledgment persisted
 them, and the agent's own defaults otherwise. A run settled as `cancelled` is user intent, not a
 failure: relaunch it [ONLY] when the user asks.
+
+## Answering a subagent's question
+
+A run that needs a decision only its caller can make stops and asks: it calls
+`subagent_callback`, and that tool stays blocked until an answer arrives, the child's own timeout
+expires, or the job is cancelled. The question lands in this conversation as its own message,
+carrying the job id, the agent, and the question verbatim. [ALWAYS] read it before deciding: the
+child stopped because it cannot continue on its own.
+
+Answer it with the two inject verbs. `steer` or `followUp` against a job with a pending question
+delivers the message to the child as the answer, instead of injecting it into the live session or
+queueing it for the end of the run:
+
+```json
+{"action": "steer", "id": "S1001", "message": "Use the Postgres schema under db/migrations; ignore the legacy one."}
+```
+
+The message text is the whole answer: the child receives it verbatim and nothing else, so put the
+decision in it rather than a pointer to where the decision lives. With no question pending, both
+verbs behave exactly as described above.
+
+One question per run at a time. While a question waits, a second `subagent_callback` call from the
+same run is refused, so the child is expected to put every point into a single message. Answering,
+or letting the question expire, frees the slot.
+
+Not answering is a legitimate answer. The child waits its `timeoutMs` (five minutes by default, or
+the value it passed for that call), then gets an error with no answer and carries on with its own
+judgment. Silence therefore reads as "decide it yourself", never as "stop", so answer when the
+decision actually matters; a withdrawn question costs the child the wait and nothing more.
+
+The capability is switchable by whoever runs it:
+
+- Per agent, with `disallowedTools: subagent_callback` in the agent's frontmatter, or in its
+  `settings.json` override. `disallowedTools: subagent` does not turn it off: launching a child
+  and reporting back to the launcher are separate directions.
+- Globally, with `"disallowChildCallback": true` under the `pi-simple-agents` key of
+  `settings.json`. Absent means enabled.
+
+A child that cannot open a question runs exactly as it did before the tool existed.
 
 ## Per-call overrides
 

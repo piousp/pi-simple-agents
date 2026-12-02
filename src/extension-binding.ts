@@ -1,4 +1,5 @@
 import type { SourceInfo } from "@earendil-works/pi-coding-agent";
+import type { AgentConfig } from "./agents.ts";
 import { CLAUDE_INERT_TOOLS } from "./claude-compat.ts";
 
 /**
@@ -16,10 +17,21 @@ export const SUBAGENT_TOOL_NAME = "subagent";
 /** The job-management tool this package registers alongside the subagent tool: status/list/cancel/steer/followUp/retry/continue over the same job registry. */
 export const SUBAGENT_JOB_TOOL_NAME = "subagent_job";
 
-/** Every tool this package registers itself. Excluded as a set from needsExtensionBinding and missingRequestedTools: a run whose toolset shows only these needs no session_start (the nested run makes its own binding decision), and a requested package tool is never "missing". Missing the second entry here is what made 1.5.2's subagent_job trigger a bind for every run whose toolset included it. */
+/** The callback tool this package injects into a child session (src/callback-tool.ts builds it): it lets a subagent ask the agent that launched it a question and wait for the answer. The name lives here, beside the other two, because this module is the one that decides which names are the package's own — callback-tool.ts imports and re-exports it, so a module cycle never appears. */
+export const SUBAGENT_CALLBACK_TOOL_NAME = "subagent_callback";
+
+/** Every tool this package registers or injects itself. Excluded as a set from
+    needsExtensionBinding and missingRequestedTools: a run whose toolset shows
+    only these needs no session_start (the nested run makes its own binding
+    decision), and a requested package tool is never "missing". Missing an entry
+    here is what made 1.5.2's subagent_job trigger a bind for every run whose
+    toolset included it, and what made a child that listed the injected callback
+    fail the fail-loud check with "requested tool(s) never registered" instead of
+    running without it. */
 export const PACKAGE_TOOL_NAMES: ReadonlySet<string> = new Set([
   SUBAGENT_TOOL_NAME,
   SUBAGENT_JOB_TOOL_NAME,
+  SUBAGENT_CALLBACK_TOOL_NAME,
 ]);
 
 /**
@@ -110,3 +122,37 @@ export function missingRequestedTools(
  * possible either — inlining is the only option.
  */
 export type ExtensionMode = "tui" | "rpc" | "json" | "print";
+
+/** What resolveChildTools decides for one child session: whether this package
+    injects the callback tool and the job tool, the extra names to merge into
+    its allowlist, and the names to exclude. */
+export interface ChildToolExtras {
+  readonly injectCallback: boolean;
+  readonly grantJobTool: boolean;
+  readonly extraToolNames: readonly string[];
+  /** Names the child session must exclude. The extension registers
+      `subagent_job` for every child, so one with no `tools:` list reaches it
+      whatever grantJobTool decided: naming it here is what makes a withhold
+      real. Empty when the child may spawn, because then nothing is taken away. */
+  readonly excludeToolNames: readonly string[];
+}
+
+/** The package's own tools a child session gets, resolved from the agent's own
+    `tools:` allowlist and `disallowedTools:` denylist and from the
+    settings-level callback opt-out. The three names it reads are this module's
+    constants, beside the matcher that reads the entries. */
+export function resolveChildTools(agent: AgentConfig, disallowChildCallback: boolean): ChildToolExtras {
+  const denied = (name: string): boolean =>
+    agent.disallowedTools !== undefined && matchesToolEntries(agent.disallowedTools, name);
+
+  const available = (name: string): boolean =>
+    (agent.tools === undefined || matchesToolEntries(agent.tools, name)) && !denied(name);
+
+  const injectCallback = !disallowChildCallback && !denied(SUBAGENT_CALLBACK_TOOL_NAME);
+  const grantJobTool = available(SUBAGENT_TOOL_NAME) && !denied(SUBAGENT_JOB_TOOL_NAME);
+  const extraToolNames = [
+    ...(injectCallback ? [SUBAGENT_CALLBACK_TOOL_NAME] : []),
+    ...(grantJobTool ? [SUBAGENT_JOB_TOOL_NAME] : []),
+  ];
+  return { injectCallback, grantJobTool, extraToolNames, excludeToolNames: grantJobTool ? [] : [SUBAGENT_JOB_TOOL_NAME] };
+}

@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   buildPeekLines,
+  buildHeader,
   PeekOverlayComponent,
   createPeekManager,
   type EntryWrapCache,
@@ -1547,4 +1548,32 @@ test("buildPeekLines: the footer always offers the thinking toggle beside the sc
 
   // The longer footer still fits the frame it is drawn in.
   for (const line of short) assert.ok(visible(line).length <= 80, `too wide: ${visible(line)}`);
+});
+
+// T41: the window's own header names the block, right after the elapsed column
+// (where the reader already looks for how long the job has been going) and
+// before the usage footer, which keeps its place at the tail.
+test("buildHeader: an open question adds a '· waiting for answer' segment after the elapsed one and leaves the rest of the header alone", () => {
+  const pending = runningJob({ callback: { asked: 1, answered: 0, pending: { question: "may I deploy now?", askedAt: 0 } } });
+  assert.equal(
+    buildHeader(pending, 5_000, theme),
+    "S1001 <accent>scout</accent> <accent>running</accent> \u00b7 5s \u00b7 waiting for answer",
+  );
+
+  const usage = { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, cost: 0.01, isSubscription: false, context: undefined };
+  const withUsage = runningJob({
+    callback: { asked: 1, answered: 0, pending: { question: "may I deploy now?", askedAt: 0 } },
+    progress: { agent: "scout", runningTools: [], history: [], done: false, usage },
+  });
+  assert.equal(
+    buildHeader(withUsage, 5_000, theme),
+    "S1001 <accent>scout</accent> <accent>running</accent> \u00b7 5s \u00b7 waiting for answer \u00b7 <dim>\u219110 \u21935 $0.010</dim>",
+  );
+
+  // Asked and answered, or never asked: byte-identical to the pre-question header.
+  assert.equal(
+    buildHeader(runningJob({ callback: { asked: 1, answered: 1 } }), 5_000, theme),
+    "S1001 <accent>scout</accent> <accent>running</accent> \u00b7 5s",
+  );
+  assert.equal(buildHeader(runningJob(), 5_000, theme), "S1001 <accent>scout</accent> <accent>running</accent> \u00b7 5s");
 });

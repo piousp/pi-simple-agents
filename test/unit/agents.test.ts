@@ -1323,6 +1323,120 @@ test("loadSettings: both files missing returns empty agentOverrides", async () =
   }
 });
 
+test("loadSettings: disallowChildCallback reads true when the file sets it, and false when the key is absent", async () => {
+  const dir = makeTmpDir();
+  try {
+    const withKey = path.join(dir, "with-key.json");
+    const withoutKey = path.join(dir, "without-key.json");
+    fs.writeFileSync(
+      withKey,
+      JSON.stringify({ "pi-simple-agents": { disallowChildCallback: true } }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      withoutKey,
+      JSON.stringify({ "pi-simple-agents": { agentOverrides: {} } }),
+      "utf8",
+    );
+
+    assert.equal((await loadSettings(withKey)).disallowChildCallback, true);
+    // Absent reads false, never undefined: the default is materialized at load
+    // so every consumer can read the flag without a presence check.
+    assert.equal((await loadSettings(withoutKey)).disallowChildCallback, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("loadSettings: a non-boolean disallowChildCallback reads false and warns naming the key and the file", async (t) => {
+  const dir = makeTmpDir();
+  try {
+    const userSettingsPath = path.join(dir, "user-settings.json");
+    fs.writeFileSync(
+      userSettingsPath,
+      JSON.stringify({ "pi-simple-agents": { disallowChildCallback: "yes" } }),
+      "utf8",
+    );
+
+    const warnSpy = t.mock.method(console, "warn");
+
+    const settings = await loadSettings(userSettingsPath);
+
+    assert.equal(settings.disallowChildCallback, false);
+    assert.equal(warnSpy.mock.calls.length, 1);
+    assert.equal(
+      warnSpy.mock.calls[0]!.arguments[0],
+      `pi-simple-agents: "disallowChildCallback" in ${userSettingsPath} is not a boolean; reading false`,
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("loadSettings: disallowChildCallback ORs the two layers — any file saying true wins", async () => {
+  const dir = makeTmpDir();
+  try {
+    const write = (filename: string, disallowChildCallback: boolean): string => {
+      const settingsPath = path.join(dir, filename);
+      fs.writeFileSync(
+        settingsPath,
+        JSON.stringify({ "pi-simple-agents": { disallowChildCallback } }),
+        "utf8",
+      );
+      return settingsPath;
+    };
+
+    const userTrue = write("user-true.json", true);
+    const userFalse = write("user-false.json", false);
+    const projectTrue = write("project-true.json", true);
+    const projectFalse = write("project-false.json", false);
+
+    assert.equal((await loadSettings(userTrue, projectFalse)).disallowChildCallback, true);
+    assert.equal((await loadSettings(userFalse, projectTrue)).disallowChildCallback, true);
+    assert.equal((await loadSettings(userFalse, projectFalse)).disallowChildCallback, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("loadSettings: the legacy 'subagents' namespace supplies disallowChildCallback when 'pi-simple-agents' sets none", async (t) => {
+  const dir = makeTmpDir();
+  try {
+    const legacyOnly = path.join(dir, "legacy-only.json");
+    const bothNamespaces = path.join(dir, "both.json");
+    fs.writeFileSync(
+      legacyOnly,
+      JSON.stringify({ subagents: { disallowChildCallback: true } }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      bothNamespaces,
+      JSON.stringify({
+        "pi-simple-agents": { disallowChildCallback: false },
+        subagents: { disallowChildCallback: true },
+      }),
+      "utf8",
+    );
+
+    const warnSpy = t.mock.method(console, "warn", () => {});
+
+    const settings = await loadSettings(legacyOnly);
+
+    assert.equal(settings.disallowChildCallback, true);
+    assert.ok(
+      warnSpy.mock.calls.some((call) =>
+        (call.arguments[0] as string).includes(`"subagents" key in ${legacyOnly} is deprecated`),
+      ),
+    );
+
+    // Same per-key precedence agentOverrides already has: the new namespace
+    // wins even when its value is false, the legacy one is only a fallback.
+    assert.equal((await loadSettings(bothNamespaces)).disallowChildCallback, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("loadSettings: legacy 'subagents' key emits a deprecation warning naming the settings file", async (t) => {
   const dir = makeTmpDir();
   try {
@@ -1532,6 +1646,47 @@ test("loadSettings: non-object agentOverrides in settings file falls back to {} 
     assert.ok(
       warnSpy.mock.calls.some((call) =>
         (call.arguments[0] as string).includes(userSettingsPath),
+      ),
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// The kill switch is a safety decision, not a side effect of the override
+// table being readable: an agentOverrides value that cannot be used must not
+// silently re-enable child callbacks, because the file said disallow.
+test("loadSettings: a non-object agentOverrides does not discard the disallowChildCallback the same file declares", async (t) => {
+  const dir = makeTmpDir();
+  try {
+    const userSettingsPath = path.join(dir, "user-settings.json");
+    const brokenSettingsPath = path.join(dir, "broken-settings.json");
+
+    fs.writeFileSync(
+      userSettingsPath,
+      JSON.stringify({
+        "pi-simple-agents": { disallowChildCallback: true, agentOverrides: "x" },
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(brokenSettingsPath, "{ not valid json", "utf8");
+
+    const warnSpy = t.mock.method(console, "warn", () => {});
+
+    // The other branch stays as it was: with nothing to read there is no
+    // declaration to honour, so the flag keeps its materialized default.
+    assert.equal((await loadSettings(brokenSettingsPath)).disallowChildCallback, false);
+
+    const settings = await loadSettings(userSettingsPath);
+
+    assert.equal(settings.disallowChildCallback, true);
+    assert.deepEqual(settings.agentOverrides, {});
+
+    const messages = warnSpy.mock.calls.map((call) => call.arguments[0] as string);
+    assert.ok(messages.includes(`pi-simple-agents: failed to parse settings file ${brokenSettingsPath}`));
+    assert.ok(
+      messages.includes(
+        `pi-simple-agents: "agentOverrides" in ${userSettingsPath} is not an object; ignoring it`,
       ),
     );
   } finally {

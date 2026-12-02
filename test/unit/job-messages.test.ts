@@ -4,7 +4,9 @@ import {
   buildSubagentToolResult,
   buildSubagentAckResult,
   buildJobCompletionMessage,
+  buildChildQuestionMessage,
   SUBAGENT_RESULT_MESSAGE_TYPE,
+  SUBAGENT_QUESTION_MESSAGE_TYPE,
 } from "../../src/job-messages.ts";
 import type { JobSnapshot, SettledJob } from "../../src/background-jobs.ts";
 import type { AgentRunResult } from "../../src/run.ts";
@@ -186,6 +188,71 @@ test("buildJobCompletionMessage: failed (run-level error) carries the run, isErr
   assert.deepEqual(options, { triggerTurn: true, deliverAs: "followUp" });
 });
 
+// --- child question message ---
+
+// T46: the coordinator learns which child is waiting, what it asked, and how to
+// answer — the message's own details carry the job identity unchanged, and the
+// delivery options are the wake-up pair the completion message uses.
+test("buildChildQuestionMessage: names job and agent, quotes the question, and wakes the coordinator as a follow-up", () => {
+  const job = runningSnapshot({
+    callback: { asked: 1, answered: 0, pending: { question: "may I deploy now?", askedAt: 1500 } },
+  });
+
+  const { message, options } = buildChildQuestionMessage(job, "may I deploy now?");
+
+  assert.equal(message.customType, SUBAGENT_QUESTION_MESSAGE_TYPE);
+  assert.equal(message.customType, "subagent-question");
+  assert.equal(message.display, true);
+  // Header identifies the job and the agent: the coordinator may have several
+  // children running, and only this pair says which one is blocked.
+  assert.match(message.content, /subagent job S1003 \(scout\) is waiting for an answer:/i);
+  // The question is quoted whole, in a paragraph of its own.
+  assert.ok(
+    message.content.split("\n\n").includes("may I deploy now?"),
+    `the question must be its own paragraph: ${JSON.stringify(message.content)}`,
+  );
+  // The actionable line names the tool, both actions and the job id, and says
+  // the sent message becomes the answer.
+  assert.match(message.content, /subagent_job/);
+  assert.match(message.content, /steer/);
+  assert.match(message.content, /followUp/);
+  assert.match(message.content, /S1003/);
+  assert.match(message.content, /answer/i);
+  // Ignoring the question stays legitimate: it expires on its own timeout.
+  assert.match(message.content, /timeout/i);
+
+  // T10: the identity of THAT question travels with the message — the same
+  // askedAt the registry stamped on callback.pending — because two questions of
+  // the same job are told apart by it, and only by it.
+  assert.deepEqual(message.details, {
+    jobId: "S1003",
+    runId: "call-1",
+    task: job.task,
+    question: "may I deploy now?",
+    askedAt: 1500,
+  });
+  assert.deepEqual(options, { triggerTurn: true, deliverAs: "followUp" });
+});
+
+// T11: with no question open the snapshot carries no pending (the presence rule
+// in background-jobs.ts toSnapshot), so there is no identity to copy and the key
+// is OMITTED — never present-but-undefined, the rule params and callback follow.
+// A message persisted by a build without this field is then the same shape as a
+// fresh one, which is what makes "no identity to compare" recognizable.
+test("buildChildQuestionMessage: details omits askedAt when the snapshot carries no pending question", () => {
+  const job = runningSnapshot({ callback: { asked: 1, answered: 1 } });
+
+  const { message } = buildChildQuestionMessage(job, "may I deploy now?");
+
+  assert.equal(Object.hasOwn(message.details, "askedAt"), false);
+  assert.deepEqual(message.details, {
+    jobId: "S1003",
+    runId: "call-1",
+    task: job.task,
+    question: "may I deploy now?",
+  });
+});
+
 test("buildJobCompletionMessage: errored (infrastructure) header carries the exception, no run", () => {
   const snapshot = runningSnapshot({ task: { agent: "scout", task: "a" } });
   const job = settledOf(snapshot, { status: "errored", settledAt: 2000, error: "boom" });
@@ -197,4 +264,44 @@ test("buildJobCompletionMessage: errored (infrastructure) header carries the exc
   assert.equal("run" in message.details, false);
   assert.equal("usage" in message.details, false);
   assert.deepEqual(options, { triggerTurn: true, deliverAs: "followUp" });
+});
+
+// T42: a job that asked its caller questions reports them back when it settles,
+// so the coordinator learns how many were asked and how many it answered — in
+// the text it reads, and in the details anything rendering the message later
+// has to work from. Jobs that never asked carry neither.
+test("buildJobCompletionMessage: a job that asked questions reports the counters in content and details, one that asked none carries neither", () => {
+  const result: AgentRunResult = { agent: "scout", task: "a", durationMs: 1, status: "success", finalText: "done" };
+  const failure: AgentRunResult = { agent: "scout", task: "a", durationMs: 1, status: "error", error: "boom" };
+  const task = { agent: "scout", task: "a" };
+  const asked = runningSnapshot({ task, callback: { asked: 1, answered: 1 } });
+
+  // Completed: the line is its own paragraph, after the run's own output.
+  const completed = buildJobCompletionMessage(settledOf(asked, { status: "completed", settledAt: 2_000, result }));
+  assert.match(completed.message.content, /^Questions to its caller: 1 asked, 1 answered\.$/m);
+  assert.deepEqual(completed.message.details.questions, { asked: 1, answered: 1 });
+
+  // Failed: the run failed, the counters still describe what it asked.
+  const failed = buildJobCompletionMessage(settledOf(asked, { status: "failed", settledAt: 2_000, result: failure }));
+  assert.match(failed.message.content, /^Questions to its caller: 1 asked, 1 answered\.$/m);
+  assert.deepEqual(failed.message.details.questions, { asked: 1, answered: 1 });
+
+  // Cancelled: a question cancelled with the job is not an answer, so the
+  // counters keep the gap the user has to see (2 asked, 0 answered).
+  const cancelledJob = runningSnapshot({ task, callback: { asked: 2, answered: 0 } });
+  const cancelled = buildJobCompletionMessage(settledOf(cancelledJob, { status: "cancelled", settledAt: 2_000, result: failure, reason: "user" }));
+  assert.match(cancelled.message.content, /^Questions to its caller: 2 asked, 0 answered\.$/m);
+  assert.deepEqual(cancelled.message.details.questions, { asked: 2, answered: 0 });
+
+  // Errored: no run result exists, the counters are all that is left to report.
+  const erroredJob = runningSnapshot({ task, callback: { asked: 3, answered: 2 } });
+  const errored = buildJobCompletionMessage(settledOf(erroredJob, { status: "errored", settledAt: 2_000, error: "boom" }));
+  assert.match(errored.message.content, /^Questions to its caller: 3 asked, 2 answered\.$/m);
+  assert.deepEqual(errored.message.details.questions, { asked: 3, answered: 2 });
+
+  // Never asked (no callback at all): no line, and the key is ABSENT — the same
+  // presence rule the rest of this file follows.
+  const silent = buildJobCompletionMessage(settledOf(runningSnapshot({ task }), { status: "completed", settledAt: 2_000, result }));
+  assert.doesNotMatch(silent.message.content, /Questions to its caller/);
+  assert.equal("questions" in silent.message.details, false);
 });

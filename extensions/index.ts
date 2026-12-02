@@ -7,16 +7,18 @@ import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { createAgentRegistry, type AgentRegistryPaths } from "../src/agent-registry.ts";
 import { MAX_TIMEOUT_MS, type RunAgentViaSdkOptions } from "../src/run.ts";
 import { SUBAGENT_TOOL_NAME, SUBAGENT_JOB_TOOL_NAME } from "../src/extension-binding.ts";
-import { createRenderSubagentCall, renderSubagentResult, renderSubagentResultMessage, type GetAgents } from "../src/render-extensions.ts";
-import { runSingleTask } from "../src/task-runner.ts";
+import { errorToolResult } from "../src/format-results.ts";
+import { createRenderSubagentCall, renderSubagentResult, renderSubagentResultMessage, createRenderSubagentQuestionMessage, type GetAgents } from "../src/render-extensions.ts";
+import { runSingleTask, RUN_INDEX } from "../src/task-runner.ts";
 import { validateSubagentParams, resolveAgent, invocationOverrideOf, applyInvocationOverride } from "../src/validate.ts";
 import type { SubagentParams as ValidatedSubagentParams, ValidationResult } from "../src/validate.ts";
-import { buildSubagentToolResult, buildSubagentAckResult, buildJobCompletionMessage, SUBAGENT_RESULT_MESSAGE_TYPE, type SubagentJobMessageDetails } from "../src/job-messages.ts";
+import { buildSubagentToolResult, buildSubagentAckResult, buildJobCompletionMessage, buildChildQuestionMessage, SUBAGENT_RESULT_MESSAGE_TYPE, SUBAGENT_QUESTION_MESSAGE_TYPE, type SubagentJobMessageDetails } from "../src/job-messages.ts";
 import { createJobRegistry, createSettleBarrier, isActive, type JobSnapshot, type SettledJob, type JobTask } from "../src/background-jobs.ts";
 import { createJobWidget } from "../src/job-widget.ts";
 import { buildJobListText, buildJobStatusText, buildSubagentSessionText, buildSubagentStatusText, buildHelpText, parseSubagentsCommand, describeCancelResult, describeInjectResult, describeClearResult, jobNotFoundText, NO_JOBS_TEXT, resolveAutoTarget, resolveActiveTarget, ambiguousJobsText, buildRelaunchCandidatesText, buildRelaunchResultText, resolveRelaunchTarget, relaunchNotFoundText, notContinuableText, consumedOrphanText, noTaskText, agentNameNotOnDiskText, isConsumedOrphan, outOfRangeRelaunchFields, NO_RETRYABLE_RUNS_TEXT, NO_CONTINUABLE_RUNS_TEXT, type SubagentStatusAccumulator, type RelaunchKind } from "../src/job-view.ts";
 import { addUsageToTotals, buildSubagentSessionReport, buildRelaunchCandidates, type ReconcileFs, type SessionEntry, type SubagentRelaunchCandidate } from "../src/session-reconcile.ts";
-import { expectedChildSessionFile, runIdDirName } from "../src/subagent-session.ts";
+import { childSessionDir, expectedChildSessionFile, runIdDirName } from "../src/subagent-session.ts";
+import { processJobTree, type JobTreeHub } from "../src/job-tree.ts";
 import type { AgentConfig } from "../src/agents.ts";
 import { createPeekManager } from "../src/peek-window.ts";
 import { createFileSessionHistory, resolveSessionHistoryFile, type SessionHistory } from "../src/session-history.ts";
@@ -33,14 +35,6 @@ const STATUS_KEY = "pi-simple-agents:subagents";
 // seam (see the default export below) and never read these.
 const AGENTS_DIR = path.join(os.homedir(), ".pi/agent/agents");
 const USER_SETTINGS_PATH = path.join(os.homedir(), ".pi", "agent", "settings.json");
-
-function errorResult(error: string) {
-  return {
-    content: [{ type: "text" as const, text: error }],
-    details: { error },
-    isError: true,
-  };
-}
 
 /** "provider/modelId" ref of the invoking context's current model, or undefined
     when the context has none (SDK consumers, non-model sessions, test fakes) —
@@ -209,6 +203,16 @@ export function deliverJobResult(pi: Pick<ExtensionAPI, "sendMessage">, job: Set
   pi.sendMessage(message, options);
 }
 
+// The job registry's onQuestion hook, sibling of deliverJobResult above and
+// split the same way (pure assembly in src/job-messages.ts, the sendMessage
+// call here). No try/catch: notifyQuestion in src/background-jobs.ts already
+// contains a throwing handler and warns with its cause, so catching here would
+// only lose that reason and leave the question unnotified either way.
+export function deliverChildQuestion(pi: Pick<ExtensionAPI, "sendMessage">, job: JobSnapshot, question: string): void {
+  const { message, options } = buildChildQuestionMessage(job, question);
+  pi.sendMessage(message, options);
+}
+
 // The new runId a retry/continue relaunch gets: kind-namespaced per source
 // run, one attempt counter per source run (the wiring tracks it, so two
 // relaunches of the same candidate never collide), compacted to a ≤64-char
@@ -317,6 +321,11 @@ export default async function (
   // execute, or nested-loader time. Always undefined in production, where
   // the real paths above apply. Mirrors createSessionOverride above.
   pathsOverride?: AgentRegistryPaths,
+  // Test seam only: the process-wide job tree this instance takes part in,
+  // substituted so a test's notes, published lists and subscribers cannot
+  // outlive the test that created them. Always undefined in production, where
+  // processJobTree() is the single hub the whole process shares.
+  treeHubOverride?: JobTreeHub,
 ): Promise<void> {
   const agentsDir = pathsOverride?.agentsDir ?? AGENTS_DIR;
   const userSettingsPath = pathsOverride?.userSettingsPath ?? USER_SETTINGS_PATH;
@@ -403,6 +412,30 @@ export default async function (
     cancel: (handle) => clearTimeout(handle as NodeJS.Timeout),
   });
 
+  // The process-wide job tree this session takes part in: the notes it writes
+  // for the jobs it launches, and the views its child sessions publish under
+  // them. processJobTree(), not a module-level hub: a parent session and its
+  // subagent sessions each load their own copy of this module.
+  const treeHub = treeHubOverride ?? processJobTree();
+  const treeSession = treeHub.openSession();
+
+  // The child half of the handshake: this session claims the directory its
+  // parent noted for it and publishes what it has, once — a repeat call
+  // neither re-attaches nor re-publishes.
+  let treeAttached = false;
+  function ensureTreeAttached(ctx: { sessionManager?: { getSessionFile(): string | undefined } }): void {
+    if (treeAttached) return;
+    // No session manager: a test fake or an SDK context with no session to
+    // place in the tree.
+    const sessionFile = ctx.sessionManager?.getSessionFile();
+    if (sessionFile === undefined) return;
+    treeAttached = treeSession.attach(path.dirname(sessionFile));
+    if (!treeAttached) return;
+    // At once: a child job that starts and settles with no event in between
+    // would otherwise reach the parent only at the next change it publishes.
+    treeSession.publish(jobs.list());
+  }
+
   // Running total of the session's subagent spend for the footer status
   // line — scoped to the factory closure like `jobs`/`uiRef`, never
   // module-level. Every settle counts one run (errored ones settle at zero
@@ -414,6 +447,7 @@ export default async function (
 
   const jobs = createJobRegistry({
     now: Date.now,
+    mintJobId: treeHub.mintJobId,
     onSettled: (job) => {
       deliverJobResult(pi, job);
       // setStatus is a no-op outside the TUI (the host's non-interactive UI
@@ -424,11 +458,28 @@ export default async function (
       const usage = "result" in job.state ? job.state.result.usage : undefined;
       addUsageToTotals(statusAcc, usage);
       uiRef?.ui?.setStatus(STATUS_KEY, buildSubagentStatusText(statusAcc));
+      // The branch belongs to this job: its child session is done once the job
+      // settles, and a child run that never bound extensions emits no
+      // session_shutdown of its own.
+      treeSession.dropChild(job.id);
     },
-    onChange: (list) => widget.refresh(list),
+    // publish notifies this session too, so the widget repaints once, through
+    // the hub subscriber below, whatever session the change came from.
+    onChange: (list) => treeSession.publish(list),
+    // Fired synchronously when a child opens a question: the message wakes the
+    // coordinator's turn so it can answer with subagent_job steer, instead of
+    // the child blocking until its own timeout goes by.
+    onQuestion: (job, question) => deliverChildQuestion(pi, job, question),
   });
   const activeRunAgents = () =>
     new Map(jobs.list().filter((j) => isActive(j.state)).map((j) => [j.runId, j.task.agent] as const));
+
+  // A child session publishing its own jobs runs its own onChange, not this
+  // one, so the hub is what tells this session to repaint the tree under its
+  // jobs. Held in this constant because the hub keeps subscribers weakly: an
+  // inline closure would be collected and the session would stop repainting.
+  const onTreeChange = () => widget.refresh(treeSession.listFor(jobs.list()));
+  const unsubscribeTree = treeHub.subscribe(onTreeChange);
 
   // In-memory per-session bookkeeping for /subagents retry|continue:
   // - consumedOrphanSegments: dir segments of orphaned children already
@@ -458,6 +509,11 @@ export default async function (
     mode: RunAgentViaSdkOptions["mode"];
     callerSessionFile: string | undefined;
     seedSessionFile?: string;
+    /** The settings kill switch as resolved by the registry load that produced
+        this launch's agents (`settings.disallowChildCallback`). Required, not
+        optional: a new launch path cannot forget to read it and silently
+        hand a child a channel its user turned off. */
+    disallowChildCallback: boolean;
     /** The invoking ctx.modelRegistry, forwarded to the run's second
         resolution source (retry/continue reach here through
         handleRelaunch's JobActionContext). */
@@ -475,7 +531,7 @@ export default async function (
     if (!modelRuntimeResult.ok) {
       throw new Error(`failed to initialize model runtime: ${modelRuntimeResult.error}`);
     }
-    return jobs.start({
+    const job = jobs.start({
       runId: input.runId,
       task: jobTaskOf(input.agent, input.params, input.parentModel),
       // Where this run's child session is expected to persist, derived from the
@@ -486,7 +542,7 @@ export default async function (
       // Deliberately NOT the tool call's own `signal`: coupling them would
       // abort the job the instant this launching turn ends. Only
       // /subagents cancel and shutdown should abort a background job.
-      run: ({ signal: jobSignal, tracker, transcript, live }) =>
+      run: ({ signal: jobSignal, tracker, transcript, live, callback }) =>
         runSingleTask(input.params, input.agent, tracker, {
           cwd: input.cwd,
           signal: jobSignal,
@@ -514,9 +570,18 @@ export default async function (
           // /subagents steer|followUp can inject into the running session.
           onSessionReady: (session) => live.set(session),
           onSessionGone: () => live.clear(),
+          // The job's own callback channel: the run's questions land there, and
+          // the parent answers them through subagent_job steer|followUp.
+          callbackChannel: callback,
+          disallowChildCallback: input.disallowChildCallback,
           createSession: createSessionOverride,
         }),
     });
+    // The directory this run's child session claims when it starts: the whole
+    // handshake between the two sessions is this note plus the child's attach.
+    const childDir = childSessionDir(input.callerSessionFile, input.runId, RUN_INDEX);
+    if (childDir !== undefined) treeSession.noteChild(job.id, childDir);
+    return job;
   }
 
   // The shared guard chain behind both relaunch verbs: runtime + persisted-
@@ -542,7 +607,7 @@ export default async function (
     // runId — those are live work, not relaunch candidates). A relaunch
     // goes through the SAME registry-load path the tool call itself
     // does, trust included, so the agent config resolves identically.
-    const { agents: availableAgents } = await registry.load(ctx.cwd, {
+    const { agents: availableAgents, settings } = await registry.load(ctx.cwd, {
       projectTrusted: ctx.isProjectTrusted?.() === true,
     });
     const candidates = buildRelaunchCandidates(sessionFile, nodeReconcileFs(), activeRunAgents());
@@ -630,6 +695,7 @@ export default async function (
       seedSessionFile,
       hostModelRegistry: ctx.hostModelRegistry,
       parentModel: ctx.parentModel,
+      disallowChildCallback: settings.disallowChildCallback,
     });
     if (candidate.status === "interrupted") {
       // The orphan's child dir is consumed by this launch: one branch
@@ -650,7 +716,7 @@ export default async function (
     ctx: JobActionContext,
   ): Promise<JobActionText> {
     if (action === "list") {
-      return { text: buildJobListText(jobs.list(), Date.now(), ctx.theme), level: "info" };
+      return { text: buildJobListText(treeSession.listFor(jobs.list()), Date.now(), ctx.theme), level: "info" };
     }
     if (action === "status") {
       let job: JobSnapshot;
@@ -737,25 +803,26 @@ export default async function (
       renderResult: renderSubagentResult,
       execute: async (toolCallId, rawParams, _signal, _onUpdate, ctx) => {
         captureUi(ctx);
+        ensureTreeAttached(ctx);
         if (!modelRuntimeResult.ok) {
-          return errorResult(`failed to initialize model runtime: ${modelRuntimeResult.error}`);
+          return errorToolResult(`failed to initialize model runtime: ${modelRuntimeResult.error}`);
         }
 
         const parsedParams = validateSubagentParams(rawParams);
         if (!parsedParams.ok) {
-          return errorResult(parsedParams.error);
+          return errorToolResult(parsedParams.error);
         }
         const params = parsedParams.value;
 
         // Project-local `.pi/agents` are read only when pi reports the project
         // trusted (ctx.isProjectTrusted); absent — older hosts, test fakes —
         // reads as untrusted, the global agents dir alone.
-        const { agents: availableAgents } = await registry.load(ctx.cwd, {
+        const { agents: availableAgents, settings } = await registry.load(ctx.cwd, {
           projectTrusted: ctx.isProjectTrusted?.() === true,
         });
         const resolved = resolveAgent(params.agent, availableAgents);
         if (!resolved.ok) {
-          return errorResult(resolved.error);
+          return errorToolResult(resolved.error);
         }
 
         const callerSessionFile = ctx.sessionManager.getSessionFile();
@@ -772,6 +839,9 @@ export default async function (
           // …as is the model ref the job views render: the child inherits this
           // session's model when neither the call nor the agent names one.
           parentModel: modelRefOf(ctx.model),
+          // Same load that discovered the agent: its settings decide whether
+          // this child may hold a callback channel.
+          disallowChildCallback: settings.disallowChildCallback,
         });
 
         // The ack records the call's REQUESTED overrides (details.params) so
@@ -802,9 +872,10 @@ export default async function (
     description: SUBAGENT_JOB_DESCRIPTION,
     parameters: SubagentJobParams,
     execute: async (_toolCallId, rawParams, _signal, _onUpdate, ctx) => {
+      ensureTreeAttached(ctx);
       const parsedParams = validateJobParams(rawParams);
       if (!parsedParams.ok) {
-        return errorResult(parsedParams.error);
+        return errorToolResult(parsedParams.error);
       }
       const { action, id, message } = parsedParams.value;
       // Guard-chain outcomes are normal results (what happened to the job);
@@ -820,11 +891,21 @@ export default async function (
   });
 
   pi.registerMessageRenderer(SUBAGENT_RESULT_MESSAGE_TYPE, renderSubagentResultMessage);
+  // The question message is its own custom type, so it needs its own renderer:
+  // an unregistered type falls back to the host's generic rendering, which
+  // would drop the title and the answer hint. It reads the live registry through
+  // this closure's `jobs`, never the persisted message, so the block's
+  // background follows the question as it settles.
+  pi.registerMessageRenderer(
+    SUBAGENT_QUESTION_MESSAGE_TYPE,
+    createRenderSubagentQuestionMessage((id) => jobs.get(id)),
+  );
 
   pi.registerCommand("subagents", {
-    description: "Background subagent jobs; /subagents peek|status|cancel|retry|continue [id], /subagents steer|followUp <id> <message>, /subagents list|clear|session, bare /subagents for help",
+    description: "Background subagent jobs; /subagents peek|status|cancel|retry|continue [id], /subagents steer|followUp <id> <message>, /subagents list|clear|session, bare /subagents for help; list also shows a subagent's own jobs, nested and read-only",
     handler: async (args, ctx) => {
       captureUi(ctx);
+      ensureTreeAttached(ctx);
       const command = parseSubagentsCommand(args);
       if (command.kind === "help") {
         ctx.ui.notify(buildHelpText(), "info");
@@ -923,5 +1004,9 @@ export default async function (
     jobs.shutdown();
     widget.dispose();
     peekManager.close();
+    // Last, so the branch this session published stops being part of its
+    // parent's list the moment the session is gone.
+    unsubscribeTree();
+    treeSession.release();
   });
 }

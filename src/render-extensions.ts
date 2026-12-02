@@ -1,17 +1,25 @@
 import type { AgentConfig } from "./agents.ts";
 import type { AgentToolResult, MessageRenderer, Theme, ToolRenderResultOptions } from "@earendil-works/pi-coding-agent";
 import { Text, MouseRegion, Box, type Component } from "@earendil-works/pi-tui";
-import type { JobTask } from "./background-jobs.ts";
-import type { SubagentJobMessageDetails } from "./job-messages.ts";
+import type { JobSnapshot, JobTask } from "./background-jobs.ts";
+import type { SubagentJobMessageDetails, SubagentQuestionMessageDetails } from "./job-messages.ts";
 import type { InvocationOverride } from "./overrides.ts";
 import { buildSubagentCallText, type SubagentCallArgs } from "./render-call.ts";
 import { buildSubagentResultText } from "./render-result.ts";
+import { questionStatusView, resolveQuestionStatus, type QuestionDisplayStatus } from "./render-question.ts";
 
 // The render-time seam over the agent registry: entry-point wiring supplies
 // this (peeking the registry for the given cwd), so this module can render
 // agent names without importing the registry or anything else from
 // extensions/.
 export type GetAgents = (cwd: string) => readonly AgentConfig[];
+
+// The render-time seam over the job registry, for the same reason as GetAgents:
+// entry-point wiring supplies a lookup into the live registry, so this module
+// renders a job's current state without importing the registry. Structural in
+// what it returns (the registry's own JobSnapshot, which the resolver's subset
+// accepts), and no test needs the registry to render a block.
+export type GetJobSnapshot = (id: string) => JobSnapshot | undefined;
 
 // One discriminated union for every shape the subagent tool's `details` field
 // can take. A type alias (not an interface) is used deliberately: object type
@@ -157,3 +165,66 @@ export const renderSubagentResultMessage: MessageRenderer<SubagentJobMessageDeta
     },
   );
 };
+
+// Renders the message a background job's child sends through the callback
+// channel: an open question, not a result. Same toolTitle styling as
+// renderSubagentResultMessage so the two subagent messages read as one family,
+// plus the one thing that message has and this one adds: a Box whose background
+// is the question's state — pending, answered, or settled without an answer. No
+// MouseRegion and no expansion state: the body is one question plus the line
+// that says how to answer, both short enough that a collapsed/expanded split
+// would have nothing to reveal.
+//
+// The state cannot live in the message's `details`: the message is persisted
+// into the transcript, so anything stored there would be frozen at ask time. It
+// is derived instead, on every paint, from the job registry snapshot the caller
+// injects (GetJobSnapshot) — the only live copy. Nothing notifies this
+// component when the job settles either: MessageRenderOptions carries no
+// invalidate, and the host rebuilds a transcript component only on its own
+// schedule (theme change, resize, a global toggle). So the block's color is
+// resolved at render time and follows the question at the next repaint, not at
+// the moment of the answer; the `builtFor` guard keeps every paint between
+// those two points from rebuilding the box.
+export function createRenderSubagentQuestionMessage(
+  getJob: GetJobSnapshot,
+): MessageRenderer<SubagentQuestionMessageDetails> {
+  return (message, _options, theme) => {
+    const details = message.details;
+    const who = details?.task?.agent ?? "subagent";
+    // `pending` maps to an empty suffix, so the title at that state is
+    // byte-identical to the one this message rendered before it had a state to
+    // show.
+    const job = details?.jobId ? ` \u00b7 job ${details.jobId}` : "";
+    // Persisted messages from earlier builds may carry no details (the same
+    // tolerance renderSubagentResultMessage keeps); the raw content is then the
+    // only copy of the question there is.
+    const question = details?.question ?? (typeof message.content === "string" ? message.content : "");
+    const hint = theme.fg("dim", `reply with subagent_job steer or followUp${details?.jobId ? ` (id ${details.jobId})` : ""} \u2014 or let it time out`);
+
+    let builtFor: QuestionDisplayStatus | undefined;
+    const box = new Box(1, 1);
+
+    function build(status: QuestionDisplayStatus): void {
+      const view = questionStatusView(status);
+      const title = `${theme.fg("toolTitle", theme.bold(`subagent ${who} asks`))}${theme.fg("dim", `${job}${view.titleSuffix}`)}`;
+      box.setBgFn((t) => theme.bg(view.bgToken, t));
+      box.clear();
+      box.addChild(new Text(`${title}\n${question}\n${hint}`, 0, 0));
+    }
+
+    return {
+      render: (width: number) => {
+        const status = resolveQuestionStatus(details, details?.jobId ? getJob(details.jobId) : undefined);
+        if (builtFor !== status) {
+          build(status);
+          builtFor = status;
+        }
+        return box.render(width);
+      },
+      invalidate: () => {
+        builtFor = undefined;
+        box.invalidate();
+      },
+    };
+  };
+}

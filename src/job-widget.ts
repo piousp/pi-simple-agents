@@ -1,6 +1,6 @@
 import { buildJobsWidgetLines } from "./job-view.ts";
 import type { ProgressTheme } from "./progress.ts";
-import type { JobSnapshot } from "./background-jobs.ts";
+import type { JobNode } from "./job-tree.ts";
 
 export const JOBS_WIDGET_KEY = "pi-simple-agents:jobs";
 const TICK_MS = 1000;
@@ -20,7 +20,7 @@ export interface JobWidgetDeps {
 }
 
 export interface JobWidget {
-  refresh(jobs: readonly JobSnapshot[]): void;
+  refresh(jobs: readonly JobNode[]): void;
   dispose(): void;
 }
 
@@ -29,7 +29,7 @@ export interface JobWidget {
 // job is active. A no-op when the host has no UI (print/json mode, or a
 // nested child session) — there's nothing to render into.
 export function createJobWidget(deps: JobWidgetDeps): JobWidget {
-  let lastJobs: readonly JobSnapshot[] = [];
+  let lastJobs: readonly JobNode[] = [];
   let tickHandle: unknown;
   let lastPushed: { ui: JobWidgetUi; key: string } | undefined;
 
@@ -80,7 +80,7 @@ export function createJobWidget(deps: JobWidgetDeps): JobWidget {
     renderOrStop();
   }
 
-  function refresh(jobs: readonly JobSnapshot[]): void {
+  function refresh(jobs: readonly JobNode[]): void {
     lastJobs = jobs;
     renderOrStop();
   }

@@ -92,17 +92,17 @@ The job keeps running in the background. When it settles, its result is delivere
 
 This means a subagent call never blocks the conversation: the model can keep working, and the user can keep typing, while one or more jobs run underneath. Running several agents at once means calling `subagent` once per task, in the same turn — each call gets its own independent job, and there is no overall limit on how many jobs run at once.
 
-Jobs are **in-memory only, per pi session**: nothing persists across a restart, and a nested subagent (one `subagent` call dispatching another) gets its own independent job set, invisible to the parent's. A session with no interactive UI (`pi -p`, `--mode json`, or a nested child session) still waits for its own background jobs to finish before the run settles — it just doesn't show the widget or `/subagents` below, since there's nothing to render them into.
+Jobs are **in-memory only, per pi session**: nothing persists across a restart. A nested subagent (one `subagent` call dispatching another) runs its own registry, and the two sessions share one job tree, so the child's jobs are listed under the job that started the child (three levels in total, the session's own jobs plus two levels of nesting under them), and leave that listing when the child session ends. The launcher reads them and nothing more: `status`, `cancel`, `steer`, `followUp` and `peek` on a nested id report the not-found wording this session already uses for an unknown id, and `retry`/`continue` find no matching settled run under this session's files. A session with no interactive UI (`pi -p`, `--mode json`, or a nested child session) still waits for its own background jobs to finish before the run settles — it just doesn't show the widget or `/subagents` below, since there's nothing to render them into.
 
 ### The `/subagents` command
 
-Bare `/subagents` (and `/subagents help`) prints the help text: every subcommand with its argument shape, plus the auto-resolution rules. `/subagents list` lists every running and recently-finished job in the current session (newest first): its id, status, elapsed time, the model it runs (`provider/modelId`) on its own line under the header, and per-task detail (live tool activity for a running job, success/failure and a usage footer for a finished one).
+Bare `/subagents` (and `/subagents help`) prints the help text: every subcommand with its argument shape, plus the auto-resolution rules. `/subagents list` lists every running and recently-finished job in the current session (newest first): its id, status, elapsed time, the model it runs (`provider/modelId`) on its own line under the header, and per-task detail (live tool activity for a running job, success/failure and a usage footer for a finished one). A job launched by a subagent of this session is listed under the job that started that subagent, indented two spaces per nesting level, and blocks from other sessions are dimmed in the TUI; a list built for the model carries the same indent with no markup. Three levels are shown in total, the session's own jobs plus two levels of nesting below them, and what the cut leaves out is summarized under its last visible ancestor as `… +N deeper jobs not shown`, N counting every hidden job of that branch. When at least one nested job is listed, the list ends with `Indented jobs run in nested sub-sessions of your jobs, read-only from this session.`
 
 `/subagents status <id>` shows what one job is doing in more detail than the list. For a running job it reports: status, elapsed time, the model it runs, the current **activity** (see below), the most recent tool call with its arguments summary, the last 10 tool calls of the run (`… (+N earlier)` elides older ones), and the live usage footer (the list view only carries usage once a job settles). For a finished job it renders exactly the list view's entry (result or error plus the usage footer). An unknown id reports `No job with id "<id>" in this session.`, the same warning wording as `cancel`.
 
 `/subagents cancel <id>` cancels a running job. `/subagents clear` drops every finished job from the list (running ones are untouched) — useful after a long session accumulates a lot of history; by default the 50 most recent finished jobs are kept automatically even without clearing.
 
-`/subagents steer <id> <message>` and `/subagents followUp <id> <message>` inject a message into a **running** job's live session. `steer` delivers the message after the job's current assistant turn and its tool calls complete, before the next model call: the agent reads it and adjusts the work still pending. `followUp` queues the message until the run finishes its pending work, and deliberately **extends the run**: the job settles only after the follow-up is processed (the run includes its follow-ups). The extension has teeth. A follow-up can push the job past the agent's `timeoutMs`, and the run then settles as timed out after N ms; follow-up turns also count toward `maxTurns`. Both commands report the SDK's own disposition for the message, `queued` (the model will receive it) or `handled` (an extension in the job's own session consumed it), as `Steering message queued for job <id>.` / `Follow-up queued for job <id> — the job settles only after it is processed.`, or the `… handled for job <id> (an extension consumed it).` variants.
+`/subagents steer <id> <message>` and `/subagents followUp <id> <message>` inject a message into a **running** job's live session. `steer` delivers the message after the job's current assistant turn and its tool calls complete, before the next model call: the agent reads it and adjusts the work still pending. `followUp` queues the message until the run finishes its pending work, and deliberately **extends the run**: the job settles only after the follow-up is processed (the run includes its follow-ups). The extension has teeth. A follow-up can push the job past the agent's `timeoutMs`, and the run then settles as timed out after N ms; follow-up turns also count toward `maxTurns`. Both commands report the SDK's own disposition for the message, `queued` (the model will receive it) or `handled` (an extension in the job's own session consumed it), as `Steering message queued for job <id>.` / `Follow-up queued for job <id> — the job settles only after it is processed.`, or the `… handled for job <id> (an extension consumed it).` variants. On a job waiting for an answer to its `subagent_callback` question, both verbs deliver the message as that answer instead of injecting it (see [Answering a question from a subagent](#answering-a-question-from-a-subagent)).
 
 With an explicit id, a guard chain runs first, and each stop is a warning: an unknown id (`No job with id "<id>" in this session.`, the same wording as `cancel`); a settled job (`Job <id> is already <status> — nothing to steer.`, or the `nothing to follow up on.` variant); a cancelling job (same shape); and a running job with no live session yet (`Job <id> is running but has no live session yet (still starting up, or already wrapping up) — …`). That last guard is what liveness tracking buys. The registry holds a per-job live-session handle, wired from the run's own `onSessionReady` (fired immediately before the task prompt, after every fail-loud check) and `onSessionGone` (fired at the top of teardown, before shutdown/dispose) callbacks, so a message racing the teardown window lands on the guard, never on a disposing session.
 
@@ -127,18 +127,40 @@ The model acts on jobs through a second tool, `subagent_job`, registered next to
 | action | effect |
 | --- | --- |
 | `status` | one job's activity, last tool calls, and usage. Bare: the single active job, or the newest settled one. |
-| `list` | every running and recently finished job, newest first. |
+| `list` | every running and recently finished job, newest first, plus the jobs this session's subagents launched, nested under the job that started each one. |
 | `cancel` | stop a running job. Half-done work stays as it is. |
 | `steer` | inject into a running job's live session, after its current tool calls. Needs `message`. |
 | `followUp` | queue a message for the end of the run; extends the run. Needs `message`. |
 | `retry` | re-dispatch a settled run as a NEW job, from zero. |
 | `continue` | relaunch an interrupted run from its persisted child session. |
 
+On a job waiting for an answer to its `subagent_callback` question, `steer` and `followUp` deliver the message as that answer — reported as `Answered job <id>'s pending question.` — and reach the live session only when no question is pending (see [Answering a question from a subagent](#answering-a-question-from-a-subagent)).
+
 `status` and `list` are read-only and unlimited. The other five are interventions, and the tool applies **no per-job limit**: any intervention on a run id is allowed on the model's own initiative, and a repeated one behaves exactly like the first. A failed guard (unknown id, settled job, no live session yet, ambiguous target) means nothing reached the job. `retry` and `continue` mint a fresh run id, so the relaunched job is a target in its own right. The only brake on a recovery loop is advisory, not enforced: when a second attempt fails the same way, the model should stop and report instead of relaunching again.
+
+A nested job is listed, never commandable from the session above it. The registry that session resolves against does not hold it, so `status`, `cancel`, `steer` and `followUp` answer `No job with id "<id>" in this session.`, and `retry`/`continue` find no run matching it on disk; the session that launched the job acts on it as usual. Each session lists its own subtree and nothing else: its jobs, the jobs those launched, and so on, three levels in total, counting its own as the first and two of nesting below them. It does not see a sibling's jobs, nor the job of its own parent. Ids come from one counter for the whole process, so a nested job is never `S1001` twice; the tree lives in memory like the jobs it lists, so a restart starts empty.
 
 Results are plain text with no theme markup, since they are read by the model. A malformed call (unknown `action`, missing or empty `message` on `steer`/`followUp`) is a tool error; every guard-chain outcome is a normal result.
 
 `peek`, `clear` and `session` have no tool equivalent: they stay command-only, because one opens a TUI overlay and the other two are user-facing bookkeeping.
+
+### Answering a question from a subagent
+
+A child run can stop and ask the agent that launched it a question, through a tool every child session receives: `subagent_callback`. Its `execute` **blocks the child** until the question is answered, so the answer arrives as that tool call's own result, inside the same run — no relaunch, no second task, no partial work thrown away. Its parameters are `question` (a non-empty string) and an optional `timeoutMs`, an integer from `1` to `86400000` ms with a `300000` (5 minutes) default.
+
+One question per run at a time. While a question is open, a second `subagent_callback` call in the same run returns an error instead of queueing behind the first, which is what keeps the answer unambiguous: one message from the caller answers exactly one question. The child is told so, and puts every point it needs into a single message.
+
+When a child opens a question, the caller gets a message of its own, custom type `subagent-question`, delivered with `triggerTurn: true` and `deliverAs: "followUp"` — it wakes a turn, and queues behind one already in flight, exactly like a job's completion message. It carries the job id, the agent, the question verbatim, and the line saying how to answer it.
+
+The answer goes back through [`subagent_job`](#the-subagent_job-tool): `steer` or `followUp` against a job with a pending question delivers its `message` to the child as the answer, instead of injecting it into the live session or queueing it for the end of the run, and both report `Answered job <id>'s pending question.` With no question pending, both verbs behave exactly as they always did. The routing is not cosmetic: the child is blocked inside a tool call, and a steering message only reaches the model at a turn boundary, so it would never reach a call that is already waiting.
+
+The wait always ends, in one of four ways: the answer; the tool's own `timeoutMs`, after which the child gets an error with no answer and decides on its own; the job being cancelled, which settles the open question as cancelled and ends the wait at once; or the run being aborted. Cancelling a job or letting it settle settles its open question as cancelled, so a question never outlives the run that asked it.
+
+The wait is visible everywhere a running job is. The running-jobs widget, `/subagents list`, `/subagents status` and the `/subagents peek` header all mark the job `waiting for answer`, with how long the question has been open: the one-line views preview the question and `status` shows it whole, while `peek` keeps the mark and the elapsed time in its header. When the job settles, its completion message closes the text with `Questions to its caller: N asked, M answered.` when the run asked any — a cancelled question is not an answered one.
+
+The question message is drawn as a block that reports its own outcome. While the question waits it carries the pending background every in-flight tool box uses; once the question is answered it turns green with `· answered`, and when it dies without an answer it turns red with `· no answer`, or `· cancelled` if the job itself was cancelled. The block derives that state from the live job rather than from the message, so it follows the question at the next repaint of the transcript instead of the instant it is answered: right after a `subagent_job` answer, or when the completion message lands, the color is already correct. A question whose job the session no longer knows — after a restart, or once the job has aged out of the recent 50 — keeps the pending look it had when it was written.
+
+Two things withhold the capability. Per agent, `disallowedTools: subagent_callback` in the agent's frontmatter (or its settings override) leaves that agent's runs without the tool; globally, `"pi-simple-agents": { "disallowChildCallback": true }` in `settings.json` does it for every child of the session (see [Overriding agent configuration (overrides)](#overriding-agent-configuration-overrides)). `disallowedTools: subagent` is a different direction and does not revoke it.
 
 ### The activity word (what a job is doing right now)
 
@@ -159,6 +181,8 @@ While at least one job is running, a persistent panel appears below the editor: 
 ```
 
 The model ref is truncated to 32 cells, so the elapsed column at the end of the line always stays visible. A job whose model is unknown (SDK and embedded callers, contexts without a session model) shows no model segment at all rather than a placeholder.
+
+The panel follows the same nesting as `/subagents list`: while a subagent's own job is running, its line sits under its launcher's line, indented two spaces per level and dimmed, and it goes away with the nested job or with the session that published it. The read-only note the list ends with has no place here, since the widget carries nothing but running jobs.
 
 It disappears automatically once nothing is running. This is how you keep track of a job that outlives whatever else the conversation moves on to: the same thing `/subagents list` shows on demand, kept visible without asking.
 
@@ -264,6 +288,8 @@ When an agent has a `tools` list (frontmatter, `settings.json` override, or per 
 - A per-call `tools` replaces the agent's list, it doesn't add to it. Repeat the agent's own tools if it still needs them.
 
 An agent with no `tools` list gets every tool the session has, every MCP tool included.
+
+This package adds its own two tools to a child's allowlist at launch, so a `tools` list never has to name them: `subagent_callback` in every child, and `subagent_job` in the children whose agent has `subagent` effectively available — listed in `tools` (or no list at all) and not denied. `disallowedTools` revokes either one by exact name; `disallowedTools: subagent` also takes `subagent_job` away with it, since the grant follows the ability to launch, and it leaves `subagent_callback` alone.
 
 ### Exposure
 
@@ -374,6 +400,16 @@ Use either the `pi-simple-agents.agentOverrides` or `subagents.agentOverrides` k
 
 > `timeoutMs` (number, milliseconds) bounds how long a subagent run may take before it's aborted. It can be set at any layer: frontmatter, settings-level `agentOverrides`, or per invocation (see [Overriding timeoutMs per invocation](#overriding-timeoutms-per-invocation)). Default when unset: `600000` (10 minutes). A ceiling of `86400000` ms (24 hours) applies everywhere: a finite value above it is clamped to the ceiling with a `console.warn`, not rejected. An invalid value (`0`, negative, `NaN`, `Infinity`, or a non-numeric value from raw JSON) falls back to the default with a `console.warn`. On expiry, the run settles as an error (`"timed out after <N>ms"`) and any partial output is discarded: it is not returned as a truncated success. The example above raises `planner`'s timeout to 30 minutes for a heavy-thinking, long-running agent. It bounds only the model/prompt execution phase: session creation and resource-loader setup happen before the timer starts and are not covered.
 
+One key sits beside `agentOverrides` rather than inside it, because it is not an agent field: `pi-simple-agents.disallowChildCallback`, a boolean that withholds the `subagent_callback` tool from every child this session launches, so no subagent can stop and ask a question (see [Answering a question from a subagent](#answering-a-question-from-a-subagent)). Default `false`. It is read at both levels and OR-ed: `true` at either level turns it off, `false` or an absent key leaves it on, and a project cannot re-enable what the user switched off. A value that is not a boolean is warned about and read as `false`.
+
+```json
+{
+  "pi-simple-agents": {
+    "disallowChildCallback": true
+  }
+}
+```
+
 ### Precedence rules
 
 ```
@@ -432,6 +468,18 @@ maxTurns: 10
 - `maxTurns` → `10` (from frontmatter, no override modified it)
 - `tools`, `description`, etc. → from frontmatter (no override modified them)
 
+The session-wide child-callback switch lives in the same files, beside `agentOverrides` (`~/.pi/agent/settings.json` here):
+
+```json
+{
+  "pi-simple-agents": {
+    "disallowChildCallback": true
+  }
+}
+```
+
+With that in place, every child this session launches runs without `subagent_callback`, and the `scout` resolution above is untouched: the key answers "may a subagent ask a question at all", never which agent runs.
+
 ## Limits
 
 - **No limit on concurrent background jobs.** Each `subagent` call gets its own independent job; calling it N times in a row starts N jobs running at once, with no cap.
@@ -446,6 +494,8 @@ maxTurns: 10
 - A `~/.pi/agent/extensions/*.ts` file that registers tools and also depends on `session_start` won't have it fire in a subagent, since it isn't an installed package. An extension that listens for `session_start` but registers no tools is never detected either.
 - A hung MCP handshake during bind is bounded to `EXTENSION_BIND_TIMEOUT_MS` (60s by default) and is abortable via the job's own cancellation (`/subagents cancel`, not the launching tool call's signal \u2014 see [Background jobs](#background-jobs)): it can't block the run indefinitely, but a handshake that never resolves still delays that job's result by up to that bound.
 - The symmetric shutdown stops the MCP connections *this subagent's own nested session* opened; it never touches the host's own MCP state (each nested session gets an independent instance of the MCP extension's factory). A shutdown that itself hangs (no timeout is applied to it) is a known residual risk. See `DEVELOPER.md` for the reasoning and the mitigation this took instead (removing the artificial mode restriction, not adding another timeout layer).
+- The child callback channel depends on the child running in-process through the SDK: `subagent_callback` is injected as a `customTools` closure held by the launching process, so its question is answered by that same process. A child that does not run that way has no route back to its launcher.
+- A question reaches its caller as a `followUp` message, which is processed when that caller's own turn ends. A subagent already blocked inside its own `subagent_callback` call has not ended its turn, so a question from its own child waits until the caller's question is answered: the nested question is not lost, but its clock keeps running while it waits. If the grandchild's `timeoutMs` expires first, it gets the timeout error and decides on its own. Brokering a long chain of questions therefore depends on every level above it answering in time.
 
 ## For developers
 

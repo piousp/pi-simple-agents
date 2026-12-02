@@ -32,6 +32,7 @@ import {
   NO_CONTINUABLE_RUNS_TEXT,
 } from "../../src/job-view.ts";
 import type { JobSnapshot, SettledJob } from "../../src/background-jobs.ts";
+import type { JobNode } from "../../src/job-tree.ts";
 import type { ProgressTheme } from "../../src/progress.ts";
 import type { AgentRunResult } from "../../src/run.ts";
 import { MAX_TIMEOUT_MS } from "../../src/run.ts";
@@ -46,7 +47,10 @@ function progressOf(agent: string, done: boolean) {
 
 const sampleResult: AgentRunResult = { agent: "scout", task: "a", durationMs: 1, status: "success", finalText: "done" };
 
-function runningJob(overrides: Partial<JobSnapshot> = {}): JobSnapshot {
+// A settled job as the node renderers see it: every node carries its level.
+type SettledNode = SettledJob & JobNode;
+
+function runningJob(overrides: Partial<JobSnapshot> = {}): JobNode {
   return {
     id: "S1003",
     runId: "call-1",
@@ -54,6 +58,7 @@ function runningJob(overrides: Partial<JobSnapshot> = {}): JobSnapshot {
     task: { agent: "scout", task: "Find all fetch() calls in src/" },
     progress: progressOf("scout", false),
     state: { status: "running" },
+    level: 1,
     ...overrides,
   };
 }
@@ -80,7 +85,7 @@ test("buildJobsWidgetLines: undefined when there are no jobs", () => {
 });
 
 test("buildJobsWidgetLines: undefined when every job is finished", () => {
-  const job: SettledJob = { ...runningJob(), state: { status: "completed", settledAt: 2_000, result: sampleResult } };
+  const job: SettledNode = { ...runningJob(), state: { status: "completed", settledAt: 2_000, result: sampleResult } };
   assert.equal(buildJobsWidgetLines([job], 3_000, theme), undefined);
 });
 
@@ -137,7 +142,7 @@ test("buildJobListText: a completed job shows its status and usage footer", () =
     agent: "scout", task: "a", durationMs: 1, status: "success", finalText: "done",
     usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, cost: 0.01, isSubscription: false, context: undefined },
   };
-  const job: SettledJob = { ...runningJob(), state: { status: "completed", settledAt: 4_000, result } };
+  const job: SettledNode = { ...runningJob(), state: { status: "completed", settledAt: 4_000, result } };
   const text = buildJobListText([job], 9_000, theme);
   assert.match(text, /completed/);
   assert.match(text, /scout/);
@@ -146,7 +151,7 @@ test("buildJobListText: a completed job shows its status and usage footer", () =
 });
 
 test("buildJobListText: a failed job shows the FAILED run label", () => {
-  const job: SettledJob = {
+  const job: SettledNode = {
     ...runningJob(),
     state: { status: "failed", settledAt: 4_000, result: { agent: "scout", task: "s", durationMs: 1, status: "error", error: "boom" } },
   };
@@ -156,17 +161,73 @@ test("buildJobListText: a failed job shows the FAILED run label", () => {
 });
 
 test("buildJobListText: an errored job shows its error", () => {
-  const job: SettledJob = { ...runningJob(), state: { status: "errored", settledAt: 4_000, error: "boom" } };
+  const job: SettledNode = { ...runningJob(), state: { status: "errored", settledAt: 4_000, error: "boom" } };
   const text = buildJobListText([job], 9_000, theme);
   assert.match(text, /errored/);
   assert.match(text, /boom/);
 });
 
 test("buildJobListText: preserves the order of the given jobs array (caller decides ordering)", () => {
-  const jobA: SettledJob = { ...runningJob({ id: "S1001" }), state: { status: "completed", settledAt: 2_000, result: sampleResult } };
-  const jobB: SettledJob = { ...runningJob({ id: "S1002" }), state: { status: "completed", settledAt: 3_000, result: sampleResult } };
+  const jobA: SettledNode = { ...runningJob({ id: "S1001" }), state: { status: "completed", settledAt: 2_000, result: sampleResult } };
+  const jobB: SettledNode = { ...runningJob({ id: "S1002" }), state: { status: "completed", settledAt: 3_000, result: sampleResult } };
   const text = buildJobListText([jobB, jobA], 5_000, theme);
   assert.ok(text.indexOf("S1002") < text.indexOf("S1001"));
+});
+
+test("buildJobListText: the read-only note closes the list only when some node sits below this session's own jobs", () => {
+  const own: SettledNode = { ...runningJob({ id: "S1001" }), state: { status: "completed", settledAt: 2_000, result: sampleResult } };
+  const nested: JobNode = { ...own, id: "S1002", level: 2 };
+
+  const withNested = buildJobListText([own, nested], 5_000, theme);
+  assert.equal(
+    withNested.split("\n").at(-1),
+    "Indented jobs run in nested sub-sessions of your jobs, read-only from this session.",
+  );
+
+  const withoutNested = buildJobListText([own], 5_000, theme);
+  assert.equal(
+    withoutNested,
+    ["S1001 completed \u00b7 1s", "  <accent>scout</accent> \u2014 success"].join("\n"),
+  );
+});
+
+test("buildJobListText: a job of a nested sub-session is indented two spaces per level and dimmed to the end of its block", () => {
+  const parent: SettledNode = { ...runningJob({ id: "S1001", startedAt: 1_000 }), state: { status: "completed", settledAt: 3_000, result: sampleResult } };
+  const child: JobNode = { ...parent, id: "S1002", startedAt: 2_000, level: 2 };
+  const grandchild: JobNode = { ...child, id: "S1003", level: 3 };
+
+  const text = buildJobListText([parent, child, grandchild], 9_000, theme);
+
+  assert.equal(
+    text,
+    [
+      "S1001 completed \u00b7 2s",
+      "  <accent>scout</accent> \u2014 success",
+      "<dim>  S1002 completed \u00b7 1s\n    <accent>scout</accent> \u2014 success</dim>",
+      "<dim>    S1003 completed \u00b7 1s\n      <accent>scout</accent> \u2014 success</dim>",
+      "Indented jobs run in nested sub-sessions of your jobs, read-only from this session.",
+    ].join("\n"),
+  );
+});
+
+test("buildJobListText: a node that hides deeper jobs shows their count behind its block, dimmed and at its children's indent", () => {
+  const parent: SettledNode = { ...runningJob({ id: "S1001", startedAt: 1_000 }), state: { status: "completed", settledAt: 3_000, result: sampleResult } };
+  const child: JobNode = { ...parent, id: "S1002", startedAt: 2_000, level: 2 };
+  const grandchild: JobNode = { ...child, id: "S1003", level: 3, hidden: 2 };
+
+  const text = buildJobListText([parent, child, grandchild], 9_000, theme);
+
+  assert.equal(
+    text,
+    [
+      "S1001 completed \u00b7 2s",
+      "  <accent>scout</accent> \u2014 success",
+      "<dim>  S1002 completed \u00b7 1s\n    <accent>scout</accent> \u2014 success</dim>",
+      "<dim>    S1003 completed \u00b7 1s\n      <accent>scout</accent> \u2014 success</dim>",
+      "<dim>      \u2026 +2 deeper jobs not shown</dim>",
+      "Indented jobs run in nested sub-sessions of your jobs, read-only from this session.",
+    ].join("\n"),
+  );
 });
 
 test("buildHelpText: every subcommand appears with its argument shape", () => {
@@ -294,8 +355,8 @@ test("resolveAutoTarget: several active jobs are ambiguous, ids newest-first (ca
   assert.deepEqual(result, { kind: "ambiguous", ids: ["S1004", "S1003", "S1002"] });
 });
 test("resolveAutoTarget: no active jobs -> the newest settled one (jobs[0])", () => {
-  const older: SettledJob = { ...runningJob({ id: "S1001" }), state: { status: "completed", settledAt: 2_000, result: sampleResult } };
-  const newer: SettledJob = { ...runningJob({ id: "S1002" }), state: { status: "completed", settledAt: 3_000, result: sampleResult } };
+  const older: SettledNode = { ...runningJob({ id: "S1001" }), state: { status: "completed", settledAt: 2_000, result: sampleResult } };
+  const newer: SettledNode = { ...runningJob({ id: "S1002" }), state: { status: "completed", settledAt: 3_000, result: sampleResult } };
   assert.deepEqual(resolveAutoTarget([newer, older]), { kind: "job", job: newer });
 });
 test("resolveAutoTarget: an empty list is none", () => {
@@ -319,7 +380,7 @@ test("resolveActiveTarget: several active jobs are ambiguous, ids newest-first (
   assert.deepEqual(result, { kind: "ambiguous", ids: ["S1003", "S1002"] });
 });
 test("resolveActiveTarget: no active jobs -> none, even when settled jobs exist", () => {
-  const settled: SettledJob = { ...runningJob({ id: "S1001" }), state: { status: "completed", settledAt: 2_000, result: sampleResult } };
+  const settled: SettledNode = { ...runningJob({ id: "S1001" }), state: { status: "completed", settledAt: 2_000, result: sampleResult } };
   assert.deepEqual(resolveActiveTarget([settled]), { kind: "none" });
 });
 test("resolveActiveTarget: an empty list is none", () => {
@@ -343,7 +404,7 @@ test("describeCancelResult: cancelling is informational", () => {
   assert.equal(level, "info");
 });
 test("describeCancelResult: not-running is a warning naming the job's current status", () => {
-  const job: JobSnapshot = { ...runningJob(), state: { status: "completed", settledAt: 2_000, result: sampleResult } };
+  const job: JobNode = { ...runningJob(), state: { status: "completed", settledAt: 2_000, result: sampleResult } };
   const { text, level } = describeCancelResult({ kind: "not-running", job });
   assert.match(text, /S1003/);
   assert.match(text, /completed/);
@@ -430,9 +491,21 @@ test("describeInjectResult: injected surfaces the SDK disposition verbatim per v
   );
 });
 
+test("describeInjectResult: answered says the job's pending question was answered, as info, for both verbs", () => {
+  const job = runningJob();
+  assert.deepEqual(
+    describeInjectResult("steer", { kind: "answered", job }),
+    { text: "Answered job S1003's pending question.", level: "info" },
+  );
+  assert.deepEqual(
+    describeInjectResult("followUp", { kind: "answered", job }),
+    { text: "Answered job S1003's pending question.", level: "info" },
+  );
+});
+
 // --- widget: activity word in the running line ---
 
-function jobWithProgress(progressOverrides: Record<string, unknown> = {}, overrides: Partial<JobSnapshot> = {}): JobSnapshot {
+function jobWithProgress(progressOverrides: Record<string, unknown> = {}, overrides: Partial<JobSnapshot> = {}): JobNode {
   const base = { agent: "scout", runningTools: [], history: [], done: false, ...progressOverrides };
   return runningJob({ progress: base, ...overrides });
 }
@@ -523,12 +596,12 @@ test("buildJobStatusText: a cancelling job keeps its header status", () => {
 });
 
 test("buildJobStatusText: settled jobs render exactly the list entry (reuse pin)", () => {
-  const settled: SettledJob = { ...runningJob(), state: { status: "completed", settledAt: 4_000, result: sampleResult } };
+  const settled: SettledNode = { ...runningJob(), state: { status: "completed", settledAt: 4_000, result: sampleResult } };
   assert.equal(buildJobStatusText(settled, 9_000, theme), buildJobListText([settled], 9_000, theme));
 });
 
 test("buildJobStatusText: a failed job shows the FAILED run label via the list entry", () => {
-  const failed: SettledJob = {
+  const failed: SettledNode = {
     ...runningJob(),
     state: { status: "failed", settledAt: 4_000, result: { agent: "scout", task: "s", durationMs: 1, status: "error", error: "boom" } },
   };
@@ -1129,7 +1202,7 @@ test("relaunch precondition texts name their run", () => {
 // the model is unknown.
 const MODEL_REF = "anthropic/claude-opus-4-8";
 
-function modelJob(overrides: Partial<JobSnapshot> = {}): JobSnapshot {
+function modelJob(overrides: Partial<JobSnapshot> = {}): JobNode {
   return runningJob({ task: { agent: "scout", task: "x", model: MODEL_REF }, ...overrides });
 }
 
@@ -1172,7 +1245,7 @@ test("buildJobListText: the model ref gets its own line directly under a running
 });
 
 test("buildJobListText: a settled job carries the model line too (every arm shares the header block)", () => {
-  const completed: SettledJob = { ...modelJob(), state: { status: "completed", settledAt: 4_000, result: sampleResult } };
+  const completed: SettledNode = { ...modelJob(), state: { status: "completed", settledAt: 4_000, result: sampleResult } };
   const lines = buildJobListText([completed], 9_000, theme).split("\n");
 
   assert.equal(lines[0], "S1003 completed \u00b7 3s");
@@ -1180,7 +1253,7 @@ test("buildJobListText: a settled job carries the model line too (every arm shar
   assert.match(lines[2], /success/);
 
   // The errored arm (no run result at all, only the exception text) shares it.
-  const errored: SettledJob = { ...modelJob(), state: { status: "errored", settledAt: 4_000, error: "boom" } };
+  const errored: SettledNode = { ...modelJob(), state: { status: "errored", settledAt: 4_000, error: "boom" } };
   const erroredLines = buildJobListText([errored], 9_000, theme).split("\n");
   assert.equal(erroredLines[1], `  ${MODEL_REF}`);
   assert.match(erroredLines[2], /boom/);
@@ -1199,4 +1272,78 @@ test("buildHelpText: the peek line says fullscreen and no longer offers w", () =
 
   assert.match(text, /peek \[id\]\s+live window over one job \(fullscreen; q\/Esc close, Ctrl\+O expand\)/);
   assert.doesNotMatch(text, /w\s+fullscreen/);
+});
+
+// --- the waiting callback question (JobSnapshot.callback) ---
+
+// T38: a pending question blocks the job until someone answers it, so both text
+// views say what is asked and for how long. The list holds one line per job and
+// previews the question; the status view is the detailed one — question whole,
+// plus how to answer it.
+test("buildJobListText/buildJobStatusText: a pending question shows the wait and the question, previewed in the list and whole in the status", () => {
+  const longQuestion = "x".repeat(90);
+  const pending = runningJob({ callback: { asked: 1, answered: 0, pending: { question: longQuestion, askedAt: 1_000 } } });
+
+  // List: the waiting line follows the job's task line, the elapsed comes from
+  // askedAt, and the question is cut at the shared 80-cell preview width.
+  const listLines = buildJobListText([pending], 61_000, theme).split("\n");
+  assert.equal(listLines.at(-1), `  waiting for answer (1m 00s): ${"x".repeat(79)}\u2026`);
+  assert.ok(!listLines.at(-1)!.includes(longQuestion));
+
+  // Status: the same segment with the question complete, then how to answer it.
+  const status = buildJobStatusText(pending, 61_000, theme);
+  assert.ok(status.includes(`waiting for answer (1m 00s): ${longQuestion}`), status);
+  assert.ok(
+    status.split("\n").includes('  Answer with the subagent_job tool \u2014 action "steer" (or "followUp") and id S1003.'),
+    status,
+  );
+
+  // A multi-line question previews as its first line in the list...
+  const multiline = runningJob({
+    callback: { asked: 2, answered: 1, pending: { question: "may I deploy now?\nsecond line", askedAt: 1_000 } },
+  });
+  assert.ok(buildJobListText([multiline], 61_000, theme).split("\n").includes("  waiting for answer (1m 00s): may I deploy now?"));
+  // ...while the status view shows it whole, second line included.
+  assert.ok(
+    buildJobStatusText(multiline, 61_000, theme).includes("waiting for answer (1m 00s): may I deploy now?\nsecond line"),
+    buildJobStatusText(multiline, 61_000, theme),
+  );
+
+  // Asked and answered: no open question, so neither view carries the line.
+  const answered = runningJob({ callback: { asked: 1, answered: 1 } });
+  assert.doesNotMatch(buildJobListText([answered], 61_000, theme), /waiting for answer/);
+  assert.doesNotMatch(buildJobStatusText(answered, 61_000, theme), /waiting for answer/);
+
+  // Never asked (no callback at all): the same absence.
+  const silent = runningJob();
+  assert.doesNotMatch(buildJobListText([silent], 61_000, theme), /waiting for answer/);
+  assert.doesNotMatch(buildJobStatusText(silent, 61_000, theme), /waiting for answer/);
+});
+
+// T40: the answer line is one text, shared with the question message, and it
+// names both actions because either one reaches the open question — a steer
+// interrupts the live turn, a followUp queues behind it.
+test("buildJobStatusText: a pending question's answer line names both actions and the job id", () => {
+  const pending = runningJob({ callback: { asked: 1, answered: 0, pending: { question: "may I deploy now?", askedAt: 1_000 } } });
+
+  const lines = buildJobStatusText(pending, 61_000, theme).split("\n");
+  assert.ok(
+    lines.includes('  Answer with the subagent_job tool \u2014 action "steer" (or "followUp") and id S1003.'),
+    lines.join("\n"),
+  );
+});
+
+// T39: the widget holds one line per job and has no room for a question, so the
+// blocking state can only be a tail suffix — and only while a question is open.
+test("buildJobsWidgetLines: an open question appends the '(waiting for answer)' suffix and moves nothing else", () => {
+  const pending = runningJob({ callback: { asked: 1, answered: 0, pending: { question: "may I deploy now?", askedAt: 1_500 } } });
+  const answered = runningJob({ callback: { asked: 1, answered: 1 } });
+  const quiet = "\u25ef S1003 <accent>scout</accent> <dim>waiting</dim> Find all fetch() calls in src/  <dim>1s</dim>";
+
+  // Asked and answered, or never asked: byte-identical to the pre-question line.
+  assert.equal(buildJobsWidgetLines([answered], 2_000, theme)![0], quiet);
+  assert.equal(buildJobsWidgetLines([runningJob()], 2_000, theme)![0], quiet);
+
+  // The suffix is the line's tail: after the elapsed column, never before it.
+  assert.equal(buildJobsWidgetLines([pending], 2_000, theme)![0], `${quiet} (waiting for answer)`);
 });

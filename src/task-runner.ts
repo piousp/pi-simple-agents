@@ -3,6 +3,9 @@ import path from "node:path";
 import { createAgentSession, DefaultResourceLoader, SessionManager, type ModelRegistry, type ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type { AgentConfig } from "./agents.ts";
 import { applyInvocationOverride } from "./agents.ts";
+import type { CallbackChannel } from "./background-jobs.ts";
+import { createSubagentCallbackTool } from "./callback-tool.ts";
+import { resolveChildTools } from "./extension-binding.ts";
 import { runAgentViaSdk, type AgentRunResult, type RunAgentViaSdkOptions } from "./run.ts";
 import type { ProgressTracker } from "./progress.ts";
 import { buildLoaderOptions } from "./loader-config.ts";
@@ -62,6 +65,14 @@ export interface RunTaskOptions {
       synthetic toolResults for the tool calls the interrupt left dangling.
       The original file on disk is read-only for this whole path. */
   seedSessionFile?: string;
+  /** This run's channel into the job that launched it (the registry's
+      io.callback). Present only when a job launched the run: SDK consumers
+      and tests have none, and then no callback tool is injected. */
+  callbackChannel?: CallbackChannel;
+  /** The user's kill switch (settings disallowChildCallback, resolved at the
+      launch's registry load): true withholds the callback tool even when a
+      channel exists. Absent reads as the setting's own default, false. */
+  disallowChildCallback?: boolean;
 }
 
 // Each dangling pair is answered with one synthetic toolResult named by the
@@ -106,8 +117,16 @@ export async function runSingleTask(
   tracker: ProgressTracker | undefined,
   options: RunTaskOptions,
 ): Promise<AgentRunResult> {
-  const { cwd, signal, modelRuntime, hostModelRegistry, callerSessionFile, runId, mode, seedSessionFile, createSession = createAgentSession, homeDir = os.homedir(), onSessionEvent, onSessionReady, onSessionGone } = options;
+  const { cwd, signal, modelRuntime, hostModelRegistry, callerSessionFile, runId, mode, seedSessionFile, callbackChannel, disallowChildCallback, createSession = createAgentSession, homeDir = os.homedir(), onSessionEvent, onSessionReady, onSessionGone } = options;
   const effectiveAgent = applyInvocationOverride(agent, invocationOverrideOf(t));
+  // Resolved on the EFFECTIVE agent: a per-call `tools:` override changes what
+  // this child may reach, so the extras follow the override, not the file.
+  const extras = resolveChildTools(effectiveAgent, disallowChildCallback === true);
+  // undefined (never an empty array) when nothing is injected: the SDK option
+  // and the allowlist merge both read absence as "no extras". A channel is not
+  // enough on its own — the extras' verdict and the channel must both be there.
+  const customTools =
+    extras.injectCallback && callbackChannel !== undefined ? [createSubagentCallbackTool(callbackChannel)] : undefined;
   let usage: AgentRunResult["usage"];
 
   try {
@@ -156,6 +175,12 @@ export async function runSingleTask(
         onSessionEvent,
         onSessionReady,
         onSessionGone,
+        // The callback tool's closure lives in THIS parent process, so the
+        // question reaches the job that launched the run and its answer comes
+        // back through the same channel (see src/callback-tool.ts).
+        customTools,
+        extraToolNames: extras.extraToolNames,
+        excludedToolNames: extras.excludeToolNames,
         mode,
       },
     );

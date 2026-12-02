@@ -62,23 +62,28 @@ export function clampThinkingLevel(level: string): ThinkingLevel | undefined {
 
 export type AwaitOutcome = "settled" | "timeout" | "aborted" | "failed";
 
+/** `settled` carries the value `work` resolved with; every other outcome carries none. */
+export type AwaitResult<T> =
+  | { outcome: "settled"; value: T; error?: unknown }
+  | { outcome: "timeout" | "aborted" | "failed"; error?: unknown };
+
 /**
  * Waits at most `ms` for `work`, or until `signal` aborts, whichever comes
  * first. Never rejects: `work`'s rejection surfaces through the return
  * value (`{ outcome: "failed", error }`), and a rejection that arrives
  * *after* we've already stopped waiting (timeout/abort) is swallowed with
  * an attached no-op `.catch()` so it can never surface as an unhandled
- * rejection.
+ * rejection. A `settled` outcome carries `work`'s resolved value.
  */
-export function awaitAtMost(
-  work: Promise<unknown>,
+export function awaitAtMost<T>(
+  work: Promise<T>,
   ms: number,
   signal?: AbortSignal,
-): Promise<{ outcome: AwaitOutcome; error?: unknown }> {
+): Promise<AwaitResult<T>> {
   return new Promise((resolve) => {
     let settled = false;
 
-    const finish = (result: { outcome: AwaitOutcome; error?: unknown }) => {
+    const finish = (result: AwaitResult<T>) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -95,7 +100,7 @@ export function awaitAtMost(
     // already settled (timeout/abort) — so a late rejection is handled here,
     // not left to surface as an unhandled rejection.
     work.then(
-      () => finish({ outcome: "settled" }),
+      (value) => finish({ outcome: "settled", value }),
       (error) => finish({ outcome: "failed", error }),
     );
   });
@@ -138,7 +143,7 @@ export function resolveMaxTurns(value: unknown): number | undefined {
 
 type CreateSessionOpts = Pick<
   CreateAgentSessionOptions,
-  "modelRuntime" | "model" | "thinkingLevel" | "tools" | "excludeTools" | "resourceLoader" | "sessionManager"
+  "modelRuntime" | "model" | "thinkingLevel" | "tools" | "customTools" | "excludeTools" | "resourceLoader" | "sessionManager"
 >;
 
 export const CONTEXT_USAGE_THROTTLE_MS = 1000;
@@ -148,6 +153,21 @@ export interface RunAgentViaSdkOptions {
   createSession: (opts: CreateSessionOpts) => Promise<Pick<CreateAgentSessionResult, "session">>;
   resourceLoader: CreateAgentSessionOptions["resourceLoader"];
   sessionManager: CreateAgentSessionOptions["sessionManager"];
+  /** Tools the launcher injects into the child session (src/callback-tool.ts
+   * builds the callback one). Their closures live in this parent process, so
+   * the injection works only because the child runs in-process through the
+   * SDK. */
+  customTools?: CreateAgentSessionOptions["customTools"];
+  /** Names to enable on top of the agent's own allowlist — the extras
+   * resolveChildTools grants this child (callback, job tool). Merged into an
+   * allowlist when the agent has one; never turned into one by itself. */
+  extraToolNames?: readonly string[];
+  /** Names to withdraw on top of the agent's own denylist — the extras
+   * resolveChildTools withheld (the job tool for a child that may not spawn).
+   * Merged into excludeTools, the option the SDK applies last: without it a
+   * withhold is only a decision, because the extension registers the job tool
+   * for every child no matter what its `tools:` list says. */
+  excludedToolNames?: readonly string[];
   signal?: AbortSignal;
   onProgressEvent?: (event: SubagentProgressEvent) => void;
   /** Raw (untranslated) AgentSessionEvent tap, invoked before usage/progress
@@ -383,6 +403,46 @@ export async function runWithTimeoutAndAbort(
   }
 }
 
+/** An entry `+name`/`-name` adjusts the session's default tool selection
+    instead of naming a tool, so a list holding one is a modifier list, not an
+    allowlist (see CreateAgentSessionOptions["tools"] in the SDK). */
+function hasToolModifiers(entries: readonly string[]): boolean {
+  return entries.some((entry) => entry.startsWith("+") || entry.startsWith("-"));
+}
+
+/** The `tools` value handed to createSession. The extras are appended so an
+    injected tool is also enabled for the model; the agent's own entries keep
+    their order and patterns. A modifier list cannot take plain names without
+    making the session creation throw, so it travels verbatim and the injected
+    tools stay with the default activation. */
+function resolveSessionTools(
+  agent: AgentConfig,
+  extraToolNames: readonly string[] | undefined,
+): string[] | undefined {
+  if (agent.tools === undefined) return undefined;
+  if (hasToolModifiers(agent.tools)) {
+    console.warn(
+      `${WARN_PREFIX}agent "${agent.name}" lists its tools with SDK modifiers (+name/-name); ` +
+        `the injected tools stay out of its tool list and rely on default activation instead`,
+    );
+    return agent.tools;
+  }
+  return [...new Set([...agent.tools, ...(extraToolNames ?? [])])];
+}
+
+/** The `excludeTools` value handed to createSession: the agent's own denylist
+    followed by the names this run withholds, both under one `Set` so a name
+    carried twice reaches the SDK once. An empty result stays undefined — the
+    shape every agent without a denylist had before, since the option's own
+    "exclude nothing" form is not the same value. */
+function resolveExcludeTools(
+  agent: AgentConfig,
+  excludedToolNames: readonly string[] | undefined,
+): string[] | undefined {
+  const merged = [...new Set([...(agent.disallowedTools ?? []), ...(excludedToolNames ?? [])])];
+  return merged.length > 0 ? merged : undefined;
+}
+
 export function runAgentViaSdk(
   agent: AgentConfig,
   task: string,
@@ -432,8 +492,13 @@ export function runAgentViaSdk(
           modelRuntime: options.modelRuntime,
           model,
           thinkingLevel,
-          tools: agent.tools,
-          excludeTools: agent.disallowedTools,
+          // The denylist rides separately (excludeTools) because the SDK
+          // applies it last — that ordering is what lets `disallowedTools:
+          // subagent_callback` take back a tool granted here, and what lets a
+          // withheld subagent_job reach a child that declared no `tools:` list.
+          tools: resolveSessionTools(agent, options.extraToolNames),
+          customTools: options.customTools,
+          excludeTools: resolveExcludeTools(agent, options.excludedToolNames),
           resourceLoader: options.resourceLoader,
           sessionManager: options.sessionManager,
         });

@@ -47,6 +47,11 @@ import { createAgentRegistry } from "../src/agent-registry.ts";
 - `src/run.ts` — `runAgentViaSdk` keeps its `new Promise` + async-IIFE shape on purpose: `settleOnce`
   must be externally callable by timeout/maxTurns/abort listeners. The two abort checks are
   phase-distinct (pre-bind, post-prompt) and live apart deliberately.
+- `src/job-tree.ts` — the process-wide job tree behind the nested listings: `createJobTreeHub`
+  (one id counter for the whole process, the per-session `jobId → child dir` notes, the lists child
+  sessions publish, one subscriber set for repaints), `processJobTree()` (the hub kept on
+  `globalThis`), and the pure `flattenJobTree` that turns this session's own jobs plus the published
+  child lists into the `JobNode` values the views render. See [src/job-tree.ts](#srcjob-treets) below.
 - `src/transcript.ts` — bounded in-memory transcript of a background job's live activity
   (`TranscriptEntry`/`TranscriptState`, pure `applySessionEvent` reducer, one `createTranscriptSink`
   factory). Fed through `runSingleTask`'s `onSessionEvent` seam (`src/run.ts` → `src/task-runner.ts` →
@@ -969,12 +974,15 @@ function createMinimalResourceLoader(agent: AgentConfig, cwd: string): DefaultRe
 7. **Does not await step 6 to completion.** Instead, it hands the actual run (everything step 6
    describes) to `jobs.start({ runId: toolCallId, task, run })` (`src/background-jobs.ts`,
    `createJobRegistry`), a per-session, in-memory registry living in the extension factory's
-   closure (not module-level — a nested child session loads this extension again and must get its
-   own independent registry, never the parent's). `start()` returns a `JobSnapshot` synchronously
+   closure (not module-level — a nested child session loads this extension again and gets its own
+   registry, so it can never act on the parent's jobs). The registry is not how the two sessions
+   find each other: `src/job-tree.ts` joins them into one listing, with the child's jobs under the
+   job that started the child. `start()` returns a `JobSnapshot` synchronously
    and launches `run` on a later microtask, so a synchronous throw inside it is also caught as an
    `errored` job rather than an unhandled rejection. `execute()` then returns immediately via
-   `buildSubagentAckResult(job)` (`src/job-messages.ts`): a job id (`S1001`, `S1002`, …,
-   `FIRST_JOB_NUMBER = 1001`), the agent/task, and explicit model-facing instructions not to
+   `buildSubagentAckResult(job)` (`src/job-messages.ts`): a job id (`S1001`, `S1002`, …, minted by
+   `processJobTree()` from `FIRST_JOB_NUMBER = 1001` in `src/job-tree.ts`), the agent/task, and
+   explicit model-facing instructions not to
    call `subagent` again to poll. The tool call's own `signal` is deliberately **not** passed to
    the job — the job gets its own `AbortController` from the registry, so the job survives past
    the end of the turn that launched it. (Esc no longer cancels a subagent run; only
@@ -1020,6 +1028,14 @@ machine-local config is the live e2e smoke's job (`PI_LIVE_E2E=1 npm run test:e2
 suite passes with an empty home: `HOME="$(mktemp -d)" npm test` (POSIX-only gate; `os.homedir()`
 uses `USERPROFILE` on Windows).
 
+A fifth optional parameter, `treeHubOverride?: JobTreeHub` (from `src/job-tree.ts`), is the last test
+seam. Always `undefined` in production, where `processJobTree()` hands over the one hub the process
+shares; a test passes its own instead, because the process hub is global state and tests sharing it
+would see each other's notes, published lists and subscribers.
+`test/unit/extensions-index.test.ts` builds a fresh `createJobTreeHub()` in `beforeEach`
+(`testTreeHub`) and hands it to every factory that test calls, through its own `extensionFactory`
+wrapper.
+
 The job's per-run worker, `runSingleTask(t, agent, tracker, options)` (resource loader
 creation/reload, session manager creation, the SDK run, and progress-tracker teardown), is
 exported from `extensions/index.ts` (was module-private) purely so its unit tests can call it
@@ -1038,15 +1054,17 @@ As of the fields connected below, `createMinimalResourceLoader`'s body is glue o
 `buildLoaderOptions` (`src/loader-config.ts`), which composes `resolveDefaultReads` and
 `filterSkillsByName`; and `runSingleTask`'s session manager is glue over
 `createSubagentSessionManager` (`src/subagent-session.ts`). The modules below are internal to
-`src/`, not exported from the package entry point — including the four behind background jobs
-(`background-jobs.ts`, `job-messages.ts`, `job-view.ts`, `job-widget.ts`), covered together in
+`src/`, not exported from the package entry point — including the five behind background jobs
+(`background-jobs.ts`, `job-messages.ts`, `job-view.ts`, `job-widget.ts`, `job-tree.ts`), covered together in
 their own section, [Background jobs](#background-jobs), right after this list.
 
 ## Background jobs
 
 Four modules implement everything step 7 above hands off to: the in-memory job registry, the
 messages a settled job delivers, the text views (widget + `/subagents`), and the widget's own
-render/ticker controller. None of them touch the SDK directly — `jobs.start()`'s `run` callback,
+render/ticker controller. A fifth, `src/job-tree.ts`, is what a session and its subagent sessions
+share so the child's jobs can be listed under the job that started it. None of them touch the SDK
+directly — `jobs.start()`'s `run` callback,
 supplied from `extensions/index.ts`, is the only place that calls `runSingleTask`/`runAgentViaSdk`.
 
 ### src/background-jobs.ts
@@ -1080,7 +1098,7 @@ type JobState =
   | { readonly status: "errored"; readonly settledAt: number; readonly error: string };
 
 interface JobSnapshot {
-  readonly id: string;        // "S1001", "S1002", … sequential, FIRST_JOB_NUMBER = 1001
+  readonly id: string;        // "S1001", "S1002", … from the process-wide counter of src/job-tree.ts
   readonly runId: string;     // the launching tool call's toolCallId → childSessionDir
   readonly startedAt: number;
   readonly task: JobTask;
@@ -1096,6 +1114,7 @@ interface JobRegistryDeps {
   onSettled: (job: SettledJob) => void;
   onChange: (jobs: readonly JobSnapshot[]) => void;
   maxRecent?: number; // default MAX_RECENT_JOBS = 50
+  mintJobId: () => string; // required: the process hub's counter, wired from treeHub.mintJobId
 }
 
 type CancelResult =
@@ -1122,8 +1141,13 @@ function createSettleBarrier(
 ```
 
 `createJobRegistry` is a per-extension-factory-invocation closure (never module-level — a nested
-child session loads this extension again and must get its own independent registry, invisible to
-the parent's). `start()` always returns synchronously with a `running` snapshot; `run` itself is
+child session loads this extension again and gets its own registry, which cannot see or command the
+parent's jobs; the listing that spans both comes from `src/job-tree.ts`). Job ids come from
+`deps.mintJobId`, which is required: the counter lives in the process hub and the registry has no id
+source of its own, so `extensions/index.ts` passes `treeHub.mintJobId`. One counter for the process
+means a parent and the subagent it launched never mint the same number, and
+`src/background-jobs.ts` does not import `src/job-tree.ts` at all. `start()` always
+returns synchronously with a `running` snapshot; `run` itself is
 invoked on a later microtask (`Promise.resolve().then(...)`), so even a synchronous throw inside it
 is caught and turned into a `failed` job rather than an unhandled rejection or a thrown `start()`.
 Settling picks `cancelled` over `completed` when the job's state was `cancelling` at the moment
@@ -1220,11 +1244,12 @@ other status builds `details` from the job's own `result` via `formatRunResult`/
 
 ```typescript
 function formatElapsed(ms: number): string; // "0s", "1m 00s", "1h 00m"
-function buildJobsWidgetLines(jobs: readonly JobSnapshot[], now: number, theme: ProgressTheme): string[] | undefined;
-function buildJobListText(jobs: readonly JobSnapshot[], now: number, theme: ProgressTheme): string;
+function buildJobsWidgetLines(jobs: readonly JobNode[], now: number, theme: ProgressTheme): string[] | undefined;
+function buildJobListText(jobs: readonly JobNode[], now: number, theme: ProgressTheme): string;
 function buildJobStatusText(job: JobSnapshot, now: number, theme: ProgressTheme): string;
 function buildHelpText(): string; // bare /subagents and /subagents help
 function jobNotFoundText(id: string): string;
+const NESTED_JOBS_NOTE = "Indented jobs run in nested sub-sessions of your jobs, read-only from this session.";
 
 type SubagentsCommand =
   | { readonly kind: "list" }
@@ -1280,12 +1305,15 @@ cells through `truncate`, so the elapsed column at the line's tail survives a lo
 without a model renders exactly the line it rendered before the field existed. `buildJobListText`
 (used by the `/subagents` command, not the widget) reuses `buildProgressLine` (`src/progress.ts`)
 for a running job's body and a local per-task renderer (agent, success/`FAILED`, usage footer) for a
-finished one; it does not re-sort — callers pass `jobs.list()`, already newest-first. Every list
+finished one; it does not re-sort: callers pass the session's flattened list
+(`listFor(jobs.list())`), which keeps the registry's newest-first order. Every list
 entry is a header line, then the job's model ref on a line of its own (two-space indent, plain
 text, omitted entirely when unknown — the shared `headerBlock`/`modelLine` pair, so the running and
 the settled arms cannot drift), then the body. `buildHelpText` backs bare `/subagents` and
 `/subagents help` (a plain-text man page); the listing moved there from the bare view in 1.5.1, and
 its `peek` line now says the window opens fullscreen, with no `w` key left to advertise.
+
+Both list views take `JobNode[]` (`src/job-tree.ts`), so an entry carries its own place in the tree. `level` shifts the whole block two spaces per level (`nodeIndent`; level 1 is a job of this session and keeps the left margin), and a block past level 1 is wrapped whole in `theme.fg("dim", ...)`, since the session above cannot command it. `hidden`, when present, adds the dim `… +N deeper jobs not shown` line right under the node that owns the cut, indented as its children would have been. `buildJobListText` closes the list with `NESTED_JOBS_NOTE` only when some node sits past level 1, so a list of this session's own jobs renders exactly as it did before nesting existed. The widget applies the same shift and dim to its one-line entries and renders neither the `hidden` line nor the note, since it carries only running jobs. On the tool's path the theme is `PLAIN_THEME`, so the model gets the indent with no markup.
 
 `buildJobStatusText` backs `/subagents status <id>`. Settled jobs reuse `buildJobListEntry` directly (the
 module-local renderer a list entry is built from), so a finished job reports identically in both. A
@@ -1316,6 +1344,118 @@ all-zero Subagents block is omitted. TOTAL's cache waste is summed at render tim
 `sub: 3 runs, 1.2M tok, $0.980` (singular/plural; the cost segment drops at zero, e.g.
 subscription-accounted sessions). Tokens are the full volume across all four buckets, formatted
 with the same `formatTokens` (`src/usage.ts`) the report uses.
+
+### src/job-tree.ts
+
+```typescript
+const MAX_LIST_DEPTH = 3;
+const FIRST_JOB_NUMBER = 1001;
+
+interface JobNode extends JobSnapshot {
+  readonly level: number;    // 1 for a job this session launched, 2 and up for the nested ones; always present
+  readonly hidden?: number;  // jobs the cut left out below this node, every level down; omitted when none
+}
+
+interface JobTreeLinks {
+  childDirOf(jobId: string): string | undefined;
+  snapshotsOf(childDir: string): readonly JobSnapshot[] | undefined;
+}
+
+interface JobTreeSession {
+  noteChild(jobId: string, childDir: string): void;
+  attach(childDir: string | undefined): boolean;
+  publish(list: readonly JobSnapshot[]): void;   // stores only when attached, notifies every time
+  listFor(own: readonly JobSnapshot[]): readonly JobNode[];
+  dropChild(jobId: string): void;
+  release(): void;
+}
+
+interface JobTreeHub {
+  mintJobId(): string;
+  openSession(): JobTreeSession;
+  subscribe(viewsChanged: () => void): () => void;
+}
+
+function flattenJobTree(own: readonly JobSnapshot[], links: JobTreeLinks, maxDepth: number = MAX_LIST_DEPTH): readonly JobNode[];
+function createJobTreeHub(firstJobNumber: number = FIRST_JOB_NUMBER): JobTreeHub;
+function processJobTree(): JobTreeHub;
+```
+
+`processJobTree()` hands out the one hub of the process, stored on `globalThis` under
+`pi-simple-agents:job-tree`. It has to live there: the host loads each extension with jiti's module
+cache off (`node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/loader.js`,
+`moduleCache: false`), so the parent session and its subagent session each hold their own copy of
+every module. A module-level singleton would give them two trees, and the handshake from one would
+never reach the other. `globalThis` is the copy both sides share.
+
+The handshake reuses the session-directory convention `src/subagent-session.ts` already had, with no
+new channel: `launchSubagentJob` notes `jobId → childSessionDir(callerSessionFile, runId, RUN_INDEX)`
+when it starts a job, and the child session claims that directory from `dirname(ctx.sessionManager.getSessionFile())`
+on its first use of `subagent`, `subagent_job` or `/subagents` (`ensureTreeAttached` in
+`extensions/index.ts`). `attach()` only succeeds while a note names that directory, so a session
+nothing launched (a CLI run, a fake context with no session file) stays out of the tree; a second
+call with the same directory stays true and publishes nothing again, and a note swept after the
+claim does not un-attach the session that won it. Once attached, the child `publish()`es its whole
+job list on every registry change, and once right after attaching: a job that starts and settles with
+no event in between would otherwise reach the parent only at the next change.
+
+`flattenJobTree` is the pure part the views consume. It walks the session's own jobs first, all at
+`level` 1, then each job's published children in the order the child session published them (newest
+first), one level deeper per step. `level` is total and always present: 1 is a job of this session, 2
+a job its own subagent launched, 3 that job's child. The walk stops at `maxDepth`, which defaults to
+`MAX_LIST_DEPTH = 3` and counts the own level as 1, so the list shows three levels in total, two of
+them nested below the job that launched them. The node that owns the cut carries `hidden`: the size
+of the whole hidden subtree, not just its next level, so the marker does not understate a branch
+three levels deep. A visited set covers cycles: a child directory that points back at a job already
+placed neither repeats it nor keeps the walk going. A node with nothing under it carries no `hidden`
+key at all: absent rather than undefined, which is what the job-tree tests pin.
+
+`mintJobId()` is the second reason the hub is shared: one counter for the process replaced the
+registry-local one (`FIRST_JOB_NUMBER` moved here with it), so a parent and the subagent it launched
+cannot both mint `S1002`. `JobRegistryDeps.mintJobId` is required, `() => string`, with no singleton
+fallback: the registry has no id source of its own, `src/background-jobs.ts` no longer imports this
+module at all, and `extensions/index.ts` passes `treeHub.mintJobId`. The registry tests build a fresh
+hub per test and inject its `mintJobId`, so ids stay deterministic instead of following the process
+counter.
+
+`subscribe` is how a session repaints when another session publishes: the hub notifies every
+subscriber and contains a throwing one with a warning, the same containment the registry's
+`emitChange` applies. Subscribers are held in a `WeakRef`, so a session whose teardown never runs (a
+child run that never bound extensions) cannot leave a subscriber behind that flattens the whole tree
+on every other session's progress event; a collected one is dropped on the way through. The reference
+being weak is why the wiring keeps its callback in a constant instead of an inline closure: nothing
+else would hold the closure, and the session would silently stop repainting.
+
+Repainting the widget has one path and only one: that subscriber. `onTreeChange` calls
+`widget.refresh(treeSession.listFor(jobs.list()))`, whatever session the change came from. The
+registry's `onChange` does a single thing per change, `treeSession.publish(list)`, and renders
+nothing itself. The widget's dedupe absorbs the notifications it already applied.
+
+`publish(list)` stores the list only when the session attached, and notifies the hub's subscribers
+either way. Notifying regardless of the store is what keeps the root session's widget alive: the
+root never attaches, since nothing notes a directory for it, so its own changes would otherwise be a
+silent no-op and its widget would freeze on the first frame.
+
+`listFor(own)` is the session's read of the tree, and the only place the sweep runs: it drops the
+notes whose jobs left `own`, notifies once if it dropped any, then returns
+`flattenJobTree(own, links)`. Sweeping and flattening both happen in there, so callers stay pure and
+no caller has to remember the order. The notes of other sessions belong to their own sweep.
+
+A job's branch is dropped at its own settle, from the parent's `onSettled`, with
+`treeSession.dropChild(job.id)`: that call removes the job's note plus whatever its child session
+published, then notifies. The parent owns the note, and a child run that needed no extension binding
+never emits a `session_shutdown` of its own, so waiting for the child's teardown would keep the branch
+alive until the whole session ended. `release()` stays on this session's own `session_shutdown` as
+hygiene: it drops the notes this session wrote plus the list it published. The published entry is
+what has to go, because the parent's note belongs to the parent and outlives the child session, and a
+note pointing at a dead session's leftovers would keep an empty branch under a live parent job.
+
+Read-only is not a flag: it falls out of the registry boundary. The parent's actions resolve against
+`jobs.get()`, which knows only its own jobs, so a nested id lands on the not-found wording every
+action already had, while the session that owns the job acts on it as usual. Nothing is persisted
+either: the branch exists while the session that published it lives, and a restart starts with an
+empty tree. `JobSnapshot` and the tool schemas stay as they were, since `JobNode` only adds fields to
+the snapshot it extends.
 
 ### src/session-reconcile.ts
 
@@ -1608,7 +1748,7 @@ interface JobWidgetDeps {
   schedule: (fn: () => void, ms: number) => unknown;
   cancel: (handle: unknown) => void;
 }
-function createJobWidget(deps: JobWidgetDeps): { refresh(jobs: readonly JobSnapshot[]): void; dispose(): void };
+function createJobWidget(deps: JobWidgetDeps): { refresh(jobs: readonly JobNode[]): void; dispose(): void };
 ```
 
 Wraps `buildJobsWidgetLines` with a self-rescheduling ticker: `refresh()` renders immediately and,
@@ -1617,16 +1757,128 @@ nothing left to show stops rescheduling itself rather than ticking forever. `ext
 wires the real `schedule`/`cancel` to `setTimeout`/`clearTimeout` (the handle `unref()`'d, so it can
 never by itself keep the process alive) and `getUi` to whatever `ExtensionContext` was last
 captured from any handler call, gated on `ctx.hasUI` — there is no "current context" otherwise
-reachable from the registry's async `onChange` callback.
+reachable from the registry's async callbacks or from the job tree's subscriber, which both fire long
+after the handler that captured it returned.
 
 The widget remembers the last push as `lastPushed: { ui, key }`, with `key` the lines joined by `\n`.
 A render whose `ui` and `key` both match skips `setWidget`, so a tick or a progress event that
 changes nothing visible costs no host repaint. `setWidget(undefined)` (the lines are gone, or
 `dispose()`) resets `lastPushed`, so the next refresh pushes again.
 
+### Child callbacks: the question channel (`subagent_callback`)
+
+A child can ask its launcher a question and wait for the answer inside the same run. Five pieces
+carry it: `src/callback-tool.ts` (the tool), `resolveChildTools` plus `ChildToolExtras` in
+`src/extension-binding.ts` (the extras verdict, next to the tool names and patterns it reads),
+`CallbackChannel` plus the `JobRecord.pending` field in `src/background-jobs.ts` (the state and the
+plumbing), `buildChildQuestionMessage` in `src/job-messages.ts` (the message), and the `onQuestion`
+wiring in `extensions/index.ts`.
+
+**The future lives in the registry's `JobRecord`, not in the tool.** `channel.ask(question)` stores
+`{ question, askedAt, resolve }` in `record.pending` and hands back a promise plus `close`; the
+tool only awaits it. The reason is who can end the wait: the answer arrives from `inject()` (the
+`subagent_job` tool and the `/subagents steer|followUp` command), and the cancellation arrives from
+`cancel()`, `cancelAll()` and `finalizeSettle()` — four call sites that hold the record and never
+hold the tool. A promise owned by the tool could not be settled by a cancel, and a question that
+outlived its run would leave the child blocked until its own `timeoutMs` for nothing, so
+`finalizeSettle` and `cancel` both settle the open question as `cancelled`. `record.pending` is
+also what keeps the one-question rule: with it set, a second `ask()` returns `{ ok: false }` and
+the tool turns that into an error, which is what makes one message from the parent an unambiguous
+answer. The counters (`asked`, `answered`) and `pending` surface through
+`JobSnapshot.callback` for the views and for the completion message; a cancelled question counts
+as asked and not answered.
+
+**`inject()` resolves the question before touching the live session.** `steer` and `followUp` share
+one body, and the `record.pending !== null` branch sits after the settled/cancelling guards and
+before the `!record.live` guard: a job whose child is blocked has an answer to deliver, whether or
+not a live-session handle exists yet. The ordering is not a convenience — a steering message
+reaches the model at a turn boundary and never inside a pending tool call, so injecting it would
+leave the child blocked until its timeout and append the text to the session for later; `followUp`
+queues to the end of the run, which a blocked child never reaches. Delivering the message as the
+settlement is therefore the only path that ends the wait, and it is why the branch precedes the
+run-extending path rather than living inside it. The result kind `answered` is what the wiring
+renders, so the caller sees which of the two happened.
+
+**Injection is a `customTools` closure, held by the launching process.** `runSingleTask` builds
+`createSubagentCallbackTool(channel)` and passes it through `RunAgentViaSdkOptions.customTools`,
+which `src/run.ts` forwards to `createAgentSession`. The closure captures the channel of the job
+that launched that child, so the question crosses processes only inside the tool call's own
+result — which is why the channel requires the child to run in-process through the SDK. To be
+precise, `customTools` is `undefined` (never an empty array) when the extras withhold the tool or
+when no channel exists: absence is what both the SDK option and the allowlist merge read as "no
+extras".
+
+**The allowlist merge and the SDK's order.** `resolveChildTools(agent, disallowChildCallback)` (in
+`src/extension-binding.ts`)
+returns `{ injectCallback, grantJobTool, extraToolNames }` and is resolved on the **effective**
+agent, after `applyInvocationOverride`, so a per-call `tools` override decides the extras too:
+`grantJobTool` follows `subagent` being effectively available (listed in `tools` or no list at all,
+and not denied), and `injectCallback` follows the setting and `disallowedTools`. `src/run.ts`
+builds `tools: agent.tools === undefined ? undefined : [...new Set([...agent.tools, ...extraToolNames])]`
+and passes `excludeTools: agent.disallowedTools` — the SDK applies the allowlist first and excludes
+after, so the merge can never re-add a tool `disallowedTools` denies, and `disallowedTools`
+revokes an extra the merge just added. The merge stays `undefined` for an agent with no `tools`
+list: it already sees the injected tools, and an `undefined` list is not the same thing to the SDK
+as a list of names.
+
+**No `reply` verb on `subagent_job`.** A third inject verb would need its own "is a question
+pending" pre-check, its own guard wording, and its own row in every view and every document, while
+meaning exactly what `steer` already means for a blocked run: put this text in front of it now.
+Keeping the `pending` branch inside `inject()` also keeps the no-question case byte-identical to
+what it was before the feature — the same two verbs, the same SDK call, the same disposition —
+instead of splitting each verb into an answered/unanswered pair the model has to choose between.
+
+**`onQuestion` and throw containment.** The registry dep is optional, and `notifyQuestion` wraps
+the call in `try`/`catch` with `warn(...)`: it runs synchronously inside `ask()`, which runs inside
+the child's tool `execute`, so a throwing handler must neither fail the child's question nor leave
+the record without its `pending` entry. The wiring's `deliverChildQuestion` deliberately has no
+`catch` of its own — the registry already contains the throw and warns with its cause, and a second
+`catch` would only lose that reason. The hook is fired with the snapshot already carrying the
+question, so the message names the job and the agent without a second lookup, and it is delivered
+with `triggerTurn: true` and `deliverAs: "followUp"`: a question nobody is woken for would simply
+expire, and queueing behind an in-flight turn is the same rule the completion message follows.
+
+**A question is a `followUp`, so a blocked caller defers it.** `deliverAs: "followUp"` is what keeps a
+question from interrupting work in progress, and it is also the reason a nested question cannot be
+answered the instant it is asked: a subagent waiting inside its own `subagent_callback` call has not
+ended its turn, so its child's question is delivered only once that turn unblocks — that is, once
+its own caller answers it. Two consequences follow, both deliberate. The nested question is never
+lost, because the message is queued rather than dropped and the registry holds its future meanwhile.
+Its `timeoutMs` keeps running regardless, so a chain whose upper levels answer slowly lets the lower
+question expire; the child then takes the error and decides on its own, which is the same contract as
+any unanswered question. Switching the nested delivery to `steer` would remove the delay and break the
+rule that a message never interrupts a turn already in progress, so the delay is documented rather
+than engineered away.
+
+**The setting is read where the agent is resolved.** `readSettingsFile` materializes
+`disallowChildCallback` as a boolean in every branch, so `SubagentSettings.disallowChildCallback`
+is required and no consumer checks for `undefined`; `loadSettings` ORs the user and project values
+(`user || project`), which makes `true` sticky across levels and lets project settings disable but
+never re-enable. It travels through the same `settingsCache` as `agentOverrides`
+(`CACHE_TTL_MS = 5_000` in `src/agents.ts`), and every launch path reads it from the same
+`registry.load()` result that resolved the agent — `execute()` and `handleRelaunch` alike — so the
+verdict and the agent can never disagree inside one call. A launch after the TTL expires re-reads
+the file, which is the same reload rule every other setting follows.
+
+**The question block derives its state on every paint.** The `subagent-question` message is persisted
+into the transcript, so nothing stored in its `details` can change afterwards: the block's color is
+resolved in `render()` from the live job registry instead. `src/render-question.ts` holds the two pure
+pieces — `resolveQuestionStatus` (open, answered, closed without an answer, cancelled) and
+`questionStatusView` (background token plus title suffix) — and
+`createRenderSubagentQuestionMessage(getJob)` in `src/render-extensions.ts` is the component that calls
+them, with `(id) => jobs.get(id)` injected by the wiring. Identity is the question, not the job:
+`details.askedAt` is compared against `callback.pending.askedAt`, so a job that asks twice keeps each
+message's own state; a message without `askedAt` (one persisted by an earlier build) and a job the
+registry no longer knows (pruned from the recent 50, or a restart) both render as pending, which is
+what the transcript said when it was written. Two questions of the same job that are already past
+share the verdict derived from the lifetime counters, because the snapshot keeps no per-question
+history. There is no `invalidate` in `MessageRenderOptions`, so the color follows the question at the
+next repaint of the transcript, not at the instant of the answer; the `builtFor` guard keeps every
+paint in between from rebuilding the box.
+
 ## Extension wiring (background jobs)
 
-`extensions/index.ts`'s default export wires all four modules above into the two registered tools,
+`extensions/index.ts`'s default export wires all five modules above into the two registered tools,
 the message renderer, the `/subagents` command, and three event handlers — all scoped inside the factory function's closure
 (per-session, like the job registry itself, never module-level):
 
@@ -1640,6 +1892,11 @@ the message renderer, the `/subagents` command, and three event handlers — all
   the global toggle. The closure-local `expanded` this introduces is reset to the current global
   value every time the host rebuilds this component (on the global toggle itself, a resize, or a
   theme change) — a click only persists until the next such rebuild.
+- `pi.registerMessageRenderer(SUBAGENT_QUESTION_MESSAGE_TYPE, createRenderSubagentQuestionMessage(...))`:
+  renders the question a child asked, boxed with `toolPendingBg` while it waits and repainted
+  `toolSuccessBg`/`toolErrorBg` once it is answered or dies unanswered; the state comes from the job
+  registry through the injected `GetJobSnapshot` lookup (see the question-block note above), not from
+  the message's own details.
 - `pi.registerCommand("subagents", ...)`: `/subagents` (list), `/subagents status <id>`,
   `/subagents cancel <id>`, `/subagents retry|continue [id]`, `/subagents clear`, dispatched
   through `parseSubagentsCommand`; the `status` case looks the snapshot up with `jobs.get(id)`
@@ -1691,7 +1948,32 @@ the message renderer, the `/subagents` command, and three event handlers — all
 - `pi.on("agent_settled", ...)`: the `!ctx.hasUI` safety-net cleanup, see above.
 - `pi.on("session_shutdown", ...)`: `uiRef?.ui?.setStatus(STATUS_KEY, undefined)` (the accumulated
   spend is per-session, so the footer line resets on every shutdown reason), then `jobs.shutdown()`
-  plus `widget.dispose()`.
+  plus `widget.dispose()`, and last `unsubscribeTree()` plus `treeSession.release()`, so the branch
+  this session published leaves its parent's list the moment the session is gone.
+
+The job tree is wired at the top of the factory, next to the registry: `const treeHub =
+treeHubOverride ?? processJobTree()` and `treeSession = treeHub.openSession()` (both closure-scoped;
+the hub is the one process-wide instance unless a test substitutes its own, and the session is this
+factory's handle on it). `ensureTreeAttached(ctx)` is the child half of the handshake: once per
+session, it claims `dirname(ctx.sessionManager.getSessionFile())` and publishes the current list; it
+runs at the top of `subagent`'s `execute`, of `subagent_job`'s `execute`, and of the `/subagents`
+handler, which are exactly the entry points a nested session reaches. `launchSubagentJob` writes the
+parent half: after `jobs.start()` it notes `childSessionDir(input.callerSessionFile, input.runId,
+RUN_INDEX)` under the new job's id.
+
+Repainting has one path. The hub subscriber is kept in a constant, `const onTreeChange = () =>
+widget.refresh(treeSession.listFor(jobs.list()))`, and registered once with
+`treeHub.subscribe(onTreeChange)`. The constant is not cosmetic: the hub holds subscribers in a
+`WeakRef`, so an inline closure would be collected and the session would stop repainting. That
+subscriber covers both directions, because `publish()` notifies on every call: it is what repaints
+this session when a child publishes (the child's own `onChange` runs in the child's registry and
+never reaches this closure), and it is also what repaints the root session, which never attaches and
+so never stores a list. The registry's `onChange` does one thing per change,
+`treeSession.publish(list)`, with no render of its own. The `list` action renders the same shape,
+`buildJobListText(treeSession.listFor(jobs.list()), Date.now(), ctx.theme)`. `onSettled` ends with
+`treeSession.dropChild(job.id)`, after delivering the result: the branch belongs to the job that
+launched it, and a child run with no extension binding emits no `session_shutdown` of its own, so
+waiting for that event would keep the branch in the list after the job was done.
 
 Launching a run of one task lives in ONE closure, `launchSubagentJob(input: { params; agent;
 runId; cwd; mode; callerSessionFile; seedSessionFile?; parentModel? }): JobSnapshot` — the subagent

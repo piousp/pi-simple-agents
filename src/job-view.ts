@@ -5,7 +5,8 @@ import type { AgentRunResult } from "./run.ts";
 import { isValidTimeoutMs } from "./run.ts";
 import { isValidMaxTurns } from "./overrides.ts";
 import { runIdDirName } from "./subagent-session.ts";
-import { isActive, type CancelResult, type InjectKind, type InjectResult, type JobSnapshot } from "./background-jobs.ts";
+import { isActive, type CancelResult, type InjectKind, type InjectResult, type JobCallbackPending, type JobSnapshot } from "./background-jobs.ts";
+import type { JobNode } from "./job-tree.ts";
 import {
   RECONCILED_RUN_STATUSES,
   type CacheWaste,
@@ -45,12 +46,34 @@ const WIDGET_PREVIEW_WIDTH = 48;
 // the elapsed-time column (the line's tail) never gets pushed out of view.
 const WIDGET_MODEL_WIDTH = 32;
 
-function unfinishedTaskLine(job: JobSnapshot, now: number, theme: ProgressTheme): string | undefined {
+// An open callback question blocks the job until someone answers it, so every
+// view names it with this one phrase — widget suffix, peek header, list and
+// status — and none of them can drift apart.
+export const WAITING_FOR_ANSWER = "waiting for answer";
+
+// An open question is answered through the job tool: a steer interrupts the
+// live turn, a followUp queues behind it, and the registry gives either one to
+// the waiting question. One text for every caller that has to say how to
+// answer — this module's status view and the injected question message
+// (src/job-messages.ts).
+export function answerHint(jobId: string): string {
+  return `Answer with the subagent_job tool \u2014 action "steer" (or "followUp") and id ${jobId}.`;
+}
+
+// How long the question has been open is the reader's cue to act, so it rides
+// in the segment's own prefix; each view then appends the question at its own
+// width (the one-line list previews it, the detailed views show it whole).
+function waitingPrefix(pending: JobCallbackPending, now: number): string {
+  return `${WAITING_FOR_ANSWER} (${formatElapsed(now - pending.askedAt)}):`;
+}
+
+function unfinishedTaskLine(job: JobNode, now: number, theme: ProgressTheme): string | undefined {
   if (job.progress.done) return undefined;
 
   const cancelling = job.state.status === "cancelling";
   const marker = cancelling ? "\u25cc" : "\u25ef"; // cancelling / running
-  const suffix = cancelling ? " (cancelling)" : "";
+  const waiting = job.callback?.pending !== undefined ? ` (${WAITING_FOR_ANSWER})` : "";
+  const suffix = `${cancelling ? " (cancelling)" : ""}${waiting}`;
   const elapsed = theme.fg("dim", formatElapsed(now - job.startedAt));
 
   const agent = theme.fg("accent", job.task.agent);
@@ -63,17 +86,24 @@ function unfinishedTaskLine(job: JobSnapshot, now: number, theme: ProgressTheme)
   return `${marker} ${job.id} ${agent}${model} ${activity} ${preview}  ${elapsed}${suffix}`;
 }
 
+// One widget line per job, shifted and dimmed exactly like that node's block in
+// the list (a nested job's session is not this one's to command).
+function widgetLine(job: JobNode, now: number, theme: ProgressTheme): string | undefined {
+  const line = unfinishedTaskLine(job, now, theme);
+  return line === undefined ? undefined : jobNodeBlock(job, line, theme);
+}
+
 // Persistent-widget content: one line per still-running job, or `undefined`
 // when nothing is running (the caller clears the widget in that case instead
 // of showing an empty panel).
 export function buildJobsWidgetLines(
-  jobs: readonly JobSnapshot[],
+  jobs: readonly JobNode[],
   now: number,
   theme: ProgressTheme,
 ): string[] | undefined {
   const active = jobs.filter((j) => isActive(j.state));
   const lines = active
-    .map((job) => unfinishedTaskLine(job, now, theme))
+    .map((job) => widgetLine(job, now, theme))
     .filter((line): line is string => line !== undefined);
   if (lines.length === 0) return undefined;
   return [...lines, theme.fg("dim", "  /subagents \u00b7 /subagents peek|status|cancel <id> \u00b7 /subagents steer|followUp <id> <msg> \u00b7 clear")];
@@ -87,6 +117,10 @@ export function jobNotFoundText(id: string): string {
 // Shared empty-registry wording for the /subagents list view and the bare
 // /subagents peek fallback (nothing to open a window on).
 export const NO_JOBS_TEXT = "No background subagent jobs in this session.";
+
+// Shown only when the list carries a node from another session's tree; a list
+// of this session's own jobs gets no note.
+export const NESTED_JOBS_NOTE = "Indented jobs run in nested sub-sessions of your jobs, read-only from this session.";
 
 // One settled-task outcome line (agent — success|FAILED · usage), shared by
 // the list/status views and the peek window's frozen result line.
@@ -124,8 +158,14 @@ function buildJobListEntry(job: JobSnapshot, now: number, theme: ProgressTheme):
 
   switch (state.status) {
     case "running":
-    case "cancelling":
-      return [...header, buildProgressLine(job.progress, theme)].join("\n");
+    case "cancelling": {
+      // The waiting line follows the task line: the job is alive, what it is
+      // doing is the progress line, and why it is not getting on with it is
+      // the question below.
+      const pending = job.callback?.pending;
+      const waiting = pending ? [`  ${waitingPrefix(pending, now)} ${truncate(firstLine(pending.question))}`] : [];
+      return [...header, buildProgressLine(job.progress, theme), ...waiting].join("\n");
+    }
     case "errored":
       // Infrastructure crash: no run result exists, only the exception message.
       return [...header, `  ${state.error}`].join("\n");
@@ -158,12 +198,40 @@ export function buildHelpText(): string {
   ].join("\n");
 }
 
+// Two spaces per level below this session's own jobs, which sit at level 1 and
+// therefore carry no indent.
+function nodeIndent(level: number): string {
+  return "  ".repeat(level - 1);
+}
+
+// One node's block: shifted to its level, and dimmed whole when the job sits
+// below this session's own jobs (the read-only part of the list).
+function jobNodeBlock(node: JobNode, block: string, theme: ProgressTheme): string {
+  const indent = nodeIndent(node.level);
+  const indented = block.split("\n").map((line) => indent + line).join("\n");
+  return node.level > 1 ? theme.fg("dim", indented) : indented;
+}
+
+// The jobs the list could not show below a node at the depth limit: one dim
+// line, at the indent those hidden children would have taken.
+function hiddenLine(node: JobNode, theme: ProgressTheme): string | undefined {
+  if (node.hidden === undefined) return undefined;
+  return theme.fg("dim", `${nodeIndent(node.level + 1)}\u2026 +${node.hidden} deeper jobs not shown`);
+}
+
 // Full status listing for the `/subagents list` command. Takes jobs in whatever
 // order the caller wants shown (the registry's `list()` is already
 // newest-first); this function does not re-sort.
-export function buildJobListText(jobs: readonly JobSnapshot[], now: number, theme: ProgressTheme): string {
+export function buildJobListText(jobs: readonly JobNode[], now: number, theme: ProgressTheme): string {
   if (jobs.length === 0) return NO_JOBS_TEXT;
-  return jobs.map((job) => buildJobListEntry(job, now, theme)).join("\n");
+  const blocks: string[] = [];
+  for (const job of jobs) {
+    blocks.push(jobNodeBlock(job, buildJobListEntry(job, now, theme), theme));
+    const hidden = hiddenLine(job, theme);
+    if (hidden !== undefined) blocks.push(hidden);
+  }
+  if (jobs.some((job) => job.level > 1)) blocks.push(NESTED_JOBS_NOTE);
+  return blocks.join("\n");
 }
 
 export type SubagentsCommand =
@@ -496,6 +564,12 @@ export function buildJobStatusText(job: JobSnapshot, now: number, theme: Progres
     ...headerBlock(`${job.id} ${job.state.status} \u00b7 ${formatElapsed(now - job.startedAt)}`, job),
     `  ${theme.fg("accent", job.task.agent)} ${theme.fg("dim", `\u00b7 activity: ${activityWord(job.progress)}`)}`,
   ];
+  const pending = job.callback?.pending;
+  if (pending) {
+    // The detailed view: the question whole, and the one line that unblocks it.
+    lines.push(`  ${waitingPrefix(pending, now)} ${pending.question}`);
+    lines.push(`  ${answerHint(job.id)}`);
+  }
   const history = job.progress.history;
   if (history.length > 0) {
     lines.push(`  tool: ${history[history.length - 1]}`);
@@ -533,7 +607,8 @@ const INJECT_NOTHING_TO: Record<InjectKind, string> = {
 // Mirrors describeCancelResult for steer/followUp: warnings for every guard
 // the registry's inject() can stop at, info for a successful injection — the
 // SDK's "queued" (the model will receive it) vs "handled" (an extension
-// consumed it) disposition surfaced verbatim.
+// consumed it) disposition surfaced verbatim — and info for a message that
+// answered a job's open question instead of being injected.
 export function describeInjectResult(kind: InjectKind, result: InjectResult): { text: string; level: "info" | "warning" } {
   switch (result.kind) {
     case "not-found":
@@ -555,6 +630,10 @@ export function describeInjectResult(kind: InjectKind, result: InjectResult): { 
         text: `Failed to ${kind === "steer" ? "steer" : "follow up on"} job ${result.job.id}: ${result.error}`,
         level: "warning",
       };
+    case "answered":
+      // Both verbs share the wording: what happened is an answer to the job's
+      // question, and which verb carried it changes nothing for the user.
+      return { text: `Answered job ${result.job.id}'s pending question.`, level: "info" };
     case "injected":
       if (kind === "steer") {
         return {

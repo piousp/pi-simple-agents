@@ -1148,6 +1148,164 @@ test("runAgentViaSdk: passes tools from agent.tools", async () => {
   assert.deepEqual(capturedTools, ["read", "write"]);
 });
 
+// A granted tool only exists for the child if the session it launches can see
+// it: a name missing from the allowlist is a tool the model is never offered,
+// and a custom tool never handed to createSession is a closure the child cannot
+// call. So the extras ride the same call — appended after the agent's own
+// entries, whose order and patterns stay untouched — and the tool objects are
+// forwarded by reference, because their closure lives in this process and no
+// copy could reproduce it.
+test("runAgentViaSdk: extraToolNames are appended to the agent allowlist and the injected custom tools reach the session", async () => {
+  let capturedTools: unknown = undefined;
+  let capturedCustomTools: unknown = undefined;
+  const customTools = [{ name: "subagent_callback", execute: async () => ({ content: [] }) }] as any;
+  const fakeSession = new FakeAgentSession("done", {
+    tools: [
+      { name: "read", sourceInfo: { origin: "top-level", source: "builtin", path: "builtin:read" } },
+      { name: "subagent_callback", sourceInfo: { origin: "package", source: "pi-simple-agents", path: "package:callback" } },
+      { name: "subagent_job", sourceInfo: { origin: "package", source: "pi-simple-agents", path: "package:job" } },
+    ],
+  });
+  const createSession = async (opts: any) => {
+    capturedTools = opts.tools;
+    capturedCustomTools = opts.customTools;
+    return { session: fakeSession as any };
+  };
+
+  const result = await runAgentViaSdk(
+    makeAgent({ tools: ["read"] }),
+    "find things",
+    {
+      createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any,
+      customTools, extraToolNames: ["subagent_callback", "subagent_job"],
+    },
+  );
+
+  assert.equal(result.status, "success");
+  assert.deepEqual(capturedTools, ["read", "subagent_callback", "subagent_job"]);
+  assert.equal(capturedCustomTools, customTools);
+});
+
+// An absent allowlist is not an empty one: turning it into "just the extras"
+// would flip the session to allow-only-those-names and silently drop every
+// built-in tool the agent used to have. Undefined has to stay undefined, while
+// the injected tools — which the session gets regardless of the allowlist —
+// still arrive.
+test("runAgentViaSdk: an agent with no allowlist gets no fabricated one, and the injected tools still reach the session", async () => {
+  let capturedTools: unknown = "not-yet-captured";
+  let capturedCustomTools: unknown = undefined;
+  const customTools = [{ name: "subagent_callback" }] as any;
+  const fakeSession = new FakeAgentSession("done");
+  const createSession = async (opts: any) => {
+    capturedTools = opts.tools;
+    capturedCustomTools = opts.customTools;
+    return { session: fakeSession as any };
+  };
+
+  const result = await runAgentViaSdk(
+    makeAgent(),
+    "find things",
+    {
+      createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any,
+      customTools, extraToolNames: ["subagent_callback"],
+    },
+  );
+
+  assert.equal(result.status, "success");
+  assert.equal(capturedTools, undefined);
+  assert.equal(capturedCustomTools, customTools);
+});
+
+// An agent may already allow the job tool by name, and the grant then adds it a
+// second time. The session reads this list verbatim, so a repeated entry is
+// noise in the one place a reader looks to see what the child may call — the
+// merge collapses it back to the agent's own order.
+test("runAgentViaSdk: an extra the allowlist already admits is not duplicated in the merged list", async () => {
+  let capturedTools: unknown = undefined;
+  const fakeSession = new FakeAgentSession("done", {
+    tools: [
+      { name: "read", sourceInfo: { origin: "top-level", source: "builtin", path: "builtin:read" } },
+      { name: "subagent_job", sourceInfo: { origin: "package", source: "pi-simple-agents", path: "package:job" } },
+    ],
+  });
+  const createSession = async (opts: any) => {
+    capturedTools = opts.tools;
+    return { session: fakeSession as any };
+  };
+
+  const result = await runAgentViaSdk(
+    makeAgent({ tools: ["read", "subagent_job"] }),
+    "find things",
+    {
+      createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any,
+      extraToolNames: ["subagent_job"],
+    },
+  );
+
+  assert.equal(result.status, "success");
+  assert.deepEqual(capturedTools, ["read", "subagent_job"]);
+});
+
+// A `+name`/`-name` entry is not an allowlist entry: such a list adjusts the
+// session's default selection instead of replacing it, and mixing modifiers
+// with plain names makes createAgentSession throw — appending the injected
+// names would turn a grant into a failed run. The agent's list therefore
+// travels verbatim and the injected tools fall back to default activation.
+test("runAgentViaSdk: an agent allowlist written with SDK modifiers is passed verbatim, without the injected extra names", async (t) => {
+  for (const declared of [["+read"], ["-write"]]) {
+    const warnSpy = t.mock.method(console, "warn", () => {});
+    let capturedTools: unknown = undefined;
+    const fakeSession = new FakeAgentSession("done");
+    const createSession = async (opts: any) => {
+      capturedTools = opts.tools;
+      return { session: fakeSession as any };
+    };
+
+    await runAgentViaSdk(
+      makeAgent({ tools: declared }),
+      "find things",
+      {
+        createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any,
+        extraToolNames: ["subagent_callback"], toolGraceMs: 25,
+      },
+    );
+
+    assert.deepEqual(capturedTools, declared);
+    // One warning per run, not one per modifier entry: an agent that writes a
+    // long modifier list must not flood the log.
+    assert.equal(warnSpy.mock.callCount(), 1);
+    const message = warnSpy.mock.calls[0]!.arguments[0] as string;
+    assert.ok(message.includes("scout"), "the warning names the agent whose list uses modifiers");
+    assert.ok(message.includes("modifiers"), "the warning says why the injected tools were left out");
+
+    warnSpy.mock.restore();
+  }
+});
+
+// The extras are granted by this process, not registered by an extension that
+// could still show up during the grace window, so the fail-loud check has to
+// keep reading the agent's own list: validating the merged one would fail a run
+// whose child was granted a tool no extension ever registers.
+test("runAgentViaSdk: an extra the session never registers does not trip the fail-loud tool check", async () => {
+  const fakeSession = new FakeAgentSession("found it", {
+    tools: [{ name: "read", sourceInfo: { origin: "top-level", source: "builtin", path: "builtin:read" } }],
+  });
+  const createSession = async () => ({ session: fakeSession as any });
+
+  const result = await runAgentViaSdk(
+    makeAgent({ tools: ["read"] }),
+    "find things",
+    {
+      createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any,
+      extraToolNames: ["subagent_callback"], toolGraceMs: 25,
+    },
+  );
+
+  assert.equal(result.status, "success");
+  assert.equal((result as any).finalText, "found it");
+  assert.ok(fakeSession.callOrder.includes("prompt"), "the granted extra is not a requested tool, so it never blocks the prompt");
+});
+
 test("runAgentViaSdk: forwards agent.disallowedTools as excludeTools", async () => {
   let capturedExcludeTools: unknown = undefined;
   const fakeSession = new FakeAgentSession("done");
@@ -1180,6 +1338,30 @@ test("runAgentViaSdk: agent.disallowedTools undefined forwards excludeTools as u
   );
 
   assert.equal(capturedExcludeTools, undefined);
+});
+
+// The agent's own denylist and the names this run must withdraw reach the session
+// as one option: the SDK applies excludeTools last, and that ordering is the only
+// point where a tool granted earlier gets taken back. So the two lists merge,
+// keeping the agent's order and collapsing a name both of them carry into one
+// entry — while a run with nothing to exclude keeps passing undefined, the shape
+// an absent denylist always had (an empty array would be a different option).
+test("runAgentViaSdk: excludeTools merges the agent denylist with the names the run withdraws, without duplicates", async () => {
+  const captured: unknown[] = [];
+  const createSession = async (opts: any) => {
+    captured.push(opts.excludeTools);
+    return { session: new FakeAgentSession("done") as any };
+  };
+  const base = { createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any };
+
+  await runAgentViaSdk(
+    makeAgent({ disallowedTools: ["grep", "subagent_job"] }),
+    "find things",
+    { ...base, excludedToolNames: ["subagent_job", "subagent_callback"] },
+  );
+  await runAgentViaSdk(makeAgent(), "find things", { ...base, excludedToolNames: [] });
+
+  assert.deepEqual(captured, [["grep", "subagent_job", "subagent_callback"], undefined]);
 });
 
 test("runAgentViaSdk: model override via applyOverrides flows through getModel", async () => {
@@ -1951,7 +2133,12 @@ test("runAgentViaSdk: session_shutdown emit rejecting warns and still disposes t
 
 test("awaitAtMost: work resolves before the deadline returns outcome 'settled'", async () => {
   const result = await awaitAtMost(Promise.resolve("value"), 200);
-  assert.deepEqual(result, { outcome: "settled" });
+  assert.deepEqual(result, { outcome: "settled", value: "value" });
+});
+
+test("awaitAtMost: a settled work hands back the value it resolved with", async () => {
+  const result = await awaitAtMost(Promise.resolve(42), 100);
+  assert.deepEqual(result, { outcome: "settled", value: 42 });
 });
 
 test("awaitAtMost: work rejects before the deadline returns outcome 'failed' with the error", async () => {

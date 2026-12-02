@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createJobWidget, JOBS_WIDGET_KEY, type JobWidgetUi } from "../../src/job-widget.ts";
-import type { JobSnapshot } from "../../src/background-jobs.ts";
+import type { JobNode } from "../../src/job-tree.ts";
+import type { ProgressTheme } from "../../src/progress.ts";
 
 function fakeScheduler() {
   let nextId = 1;
@@ -36,7 +37,7 @@ function fakeUi() {
   return { ui, calls };
 }
 
-function runningJob(startedAt = 0): JobSnapshot {
+function runningJob(startedAt = 0): JobNode {
   return {
     id: "S1001",
     runId: "call-1",
@@ -44,6 +45,7 @@ function runningJob(startedAt = 0): JobSnapshot {
     task: { agent: "scout", task: "x" },
     progress: { agent: "scout", runningTools: [], history: [], done: false },
     state: { status: "running" },
+    level: 1,
   };
 }
 
@@ -86,7 +88,7 @@ test("refresh with no running jobs clears the widget and cancels the ticker", ()
   widget.refresh([runningJob()]);
   assert.equal(scheduler.pendingCount(), 1);
 
-  const finished: JobSnapshot = { ...runningJob(), state: { status: "completed", settledAt: 0, result: { agent: "scout", task: "x", durationMs: 1, status: "success", finalText: "done" } } };
+  const finished: JobNode = { ...runningJob(), state: { status: "completed", settledAt: 0, result: { agent: "scout", task: "x", durationMs: 1, status: "success", finalText: "done" } } };
   widget.refresh([finished]);
 
   assert.equal(calls.at(-1)!.lines, undefined);
@@ -99,7 +101,7 @@ test("a cleared widget is pushed again when the same lines return", () => {
   const widget = createJobWidget({ getUi: () => ui, now: () => 0, schedule: scheduler.schedule, cancel: scheduler.cancel });
 
   widget.refresh([runningJob(0)]);
-  const finished: JobSnapshot = { ...runningJob(), state: { status: "completed", settledAt: 0, result: { agent: "scout", task: "x", durationMs: 1, status: "success", finalText: "done" } } };
+  const finished: JobNode = { ...runningJob(), state: { status: "completed", settledAt: 0, result: { agent: "scout", task: "x", durationMs: 1, status: "success", finalText: "done" } } };
   widget.refresh([finished]);
   widget.refresh([runningJob(0)]);
 
@@ -150,6 +152,28 @@ test("a tick that finds nothing to render (UI became unavailable) stops reschedu
 
   assert.equal(scheduler.pendingCount(), 0);
   assert.equal(calls.length, 1); // the tick itself never called setWidget again
+});
+
+test("a nested job's active line is indented and dimmed, and a settled nested job stays out of the widget", () => {
+  const scheduler = fakeScheduler();
+  const calls: Array<{ key: string; lines: string[] | undefined }> = [];
+  const marked: ProgressTheme = { fg: (c, t) => `<${c}>${t}</${c}>` };
+  const ui: JobWidgetUi = { setWidget: (key, lines) => calls.push({ key, lines }), theme: marked };
+  const widget = createJobWidget({ getUi: () => ui, now: () => 5_000, schedule: scheduler.schedule, cancel: scheduler.cancel });
+
+  const active: JobNode = { ...runningJob(1_000), id: "S1002", level: 2 };
+  const settled: JobNode = {
+    ...active,
+    id: "S1003",
+    state: { status: "completed", settledAt: 3_000, result: { agent: "scout", task: "x", durationMs: 1, status: "success", finalText: "done" } },
+  };
+  widget.refresh([active, settled]);
+
+  const lines = calls.at(-1)!.lines!;
+  assert.equal(lines.length, 2);
+  assert.match(lines[0], /^<dim>  \u25ef S1002 /);
+  assert.match(lines[0], /<\/dim>$/);
+  assert.ok(!lines.join("\n").includes("S1003"));
 });
 
 test("getUi() returning undefined means nothing is called", () => {
