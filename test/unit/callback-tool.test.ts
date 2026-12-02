@@ -10,6 +10,17 @@ import { resolveChildTools } from "../../src/extension-binding.ts";
 // these tests free of the SDK's session plumbing.
 const ctx = {} as ExtensionToolContext;
 
+test("description: tells the child the tool is injected at startup even when its role does not list it", () => {
+  const channel: CallbackChannel = { ask: () => ({ ok: false, reason: "already-open" } as never) };
+  const tool = createSubagentCallbackTool(channel);
+
+  // The child's agent file lists its own tools; without this line a model can
+  // read that list as "this tool is not mine" and never use a capability the
+  // launch gave it anyway.
+  assert.match(tool.description, /injected into every subagent session at startup/);
+  assert.match(tool.description, /whether or not the agent's own tool list names it/);
+});
+
 // A channel whose single open question is settled by the test, not by a clock:
 // `settle` answers it, `fail` rejects it (the late-settlement case), and a test
 // that never calls either leaves the question waiting until the tool's timeout.

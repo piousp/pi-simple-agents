@@ -37,13 +37,21 @@ export interface JobTreeSession {
   listFor(own: readonly JobSnapshot[]): readonly JobNode[];
   /** Drops a job's branch once the job that launched it is done: the note and whatever that child session published. */
   dropChild(jobId: string): void;
+  /** Repaints whoever owns this session on any tree change: its own publishes and its child sessions' ones. The callback is held strongly by the session, so it lives as long as the session does — the hub only holds the session weakly. */
+  subscribe(viewsChanged: () => void): () => void;
   release(): void;
 }
 
 export interface JobTreeHub {
   mintJobId(): string;
   openSession(): JobTreeSession;
-  subscribe(viewsChanged: () => void): () => void;
+}
+
+const SESSION_CALLBACKS = Symbol("jobTreeSessionCallbacks");
+
+/** The session's own view callbacks, kept on the session so their lifetime is the session's. */
+interface SessionWithCallbacks extends JobTreeSession {
+  readonly [SESSION_CALLBACKS]: Set<() => void>;
 }
 
 export function flattenJobTree(
@@ -114,10 +122,17 @@ export function createJobTreeHub(firstJobNumber: number = FIRST_JOB_NUMBER): Job
   let nextJobNumber = firstJobNumber;
   const notes = new Map<string, JobTreeNote>();
   const published = new Map<string, readonly JobSnapshot[]>();
-  // Weak: a session whose teardown never runs (a run with no extension binding)
-  // must not leave a subscriber that flattens the whole tree on every other
-  // session's progress event.
-  const subscribers = new Set<WeakRef<() => void>>();
+  // The SESSION is the weak reference, never the callback: a session owns its
+  // callbacks strongly, so a repaint listener lives exactly as long as the
+  // session and a session nobody holds is dropped whole. A weak callback was
+  // the bug: the widget's `onTreeChange` was a bare constant captured by no
+  // other closure, so the garbage collector took it seconds after startup and
+  // the panel never painted again (silently — deref() returning undefined is
+  // the only trace). Weak sessions keep the original intent: a session whose
+  // teardown never runs (a replaced runner the host invalidated without
+  // session_shutdown) must not keep flattening the tree on other sessions'
+  // progress events.
+  const sessions = new Set<WeakRef<SessionWithCallbacks>>();
 
   // "S" for "subagent job"; four digits so ids read as a stable-width label
   // (S1001, S1002, ...) rather than a counter that looks like an array index.
@@ -136,6 +151,9 @@ export function createJobTreeHub(firstJobNumber: number = FIRST_JOB_NUMBER): Job
 
   function openSession(): JobTreeSession {
     let attachedDir: string | undefined;
+    // Strong, and owned by the session: the hub holds the session weakly, so
+    // whatever is registered here lives as long as the session does.
+    const callbacks = new Set<() => void>();
 
     // The notes of other sessions belong to the sweep those sessions run: this
     // live set never named their jobs in the first place.
@@ -149,7 +167,7 @@ export function createJobTreeHub(firstJobNumber: number = FIRST_JOB_NUMBER): Job
       return dropped;
     }
 
-    const session: JobTreeSession = {
+    const session: SessionWithCallbacks = {
       noteChild: (jobId, childDir) => {
         notes.set(jobId, { owner: session, childDir });
       },
@@ -175,7 +193,19 @@ export function createJobTreeHub(firstJobNumber: number = FIRST_JOB_NUMBER): Job
         published.delete(note.childDir);
         notifyViewsChanged();
       },
+      subscribe: (viewsChanged) => {
+        callbacks.add(viewsChanged);
+        return () => {
+          callbacks.delete(viewsChanged);
+        };
+      },
       release: () => {
+        // Out of the registry and with its callbacks dropped BEFORE the notify
+        // below: the caller cleared this session's panel just before releasing
+        // it (widget.dispose), and repainting it from its own release would put
+        // the panel back and re-arm the tick on a session that is closing.
+        callbacks.clear();
+        sessions.delete(selfRef);
         let dropped = sweep(new Set());
         // The parent's note outlives this session (it belongs to the parent),
         // so what was published is what has to go: a note pointing at a dead
@@ -186,7 +216,10 @@ export function createJobTreeHub(firstJobNumber: number = FIRST_JOB_NUMBER): Job
         }
         if (dropped) notifyViewsChanged();
       },
+      [SESSION_CALLBACKS]: callbacks,
     };
+    const selfRef = new WeakRef<SessionWithCallbacks>(session);
+    sessions.add(selfRef);
     return session;
   }
 
@@ -197,33 +230,27 @@ export function createJobTreeHub(firstJobNumber: number = FIRST_JOB_NUMBER): Job
     return false;
   }
 
-  // One throwing subscriber must not keep the others from repainting, nor
-  // break the publish that fired it (same containment as the job registry's
-  // emitChange). A collected subscriber is dropped on the way through.
+  // One throwing callback must not keep the others from repainting, nor break
+  // the publish that fired it (same containment as the job registry's
+  // emitChange). A collected session is dropped on the way through.
   function notifyViewsChanged(): void {
-    for (const ref of subscribers) {
-      const subscriber = ref.deref();
-      if (subscriber === undefined) {
-        subscribers.delete(ref);
+    for (const ref of sessions) {
+      const session = ref.deref();
+      if (session === undefined) {
+        sessions.delete(ref);
         continue;
       }
-      try {
-        subscriber();
-      } catch (err) {
-        console.warn(`${WARN_PREFIX}job tree subscriber threw: ${toErrorMessage(err)}`);
+      for (const callback of session[SESSION_CALLBACKS]) {
+        try {
+          callback();
+        } catch (err) {
+          console.warn(`${WARN_PREFIX}job tree subscriber threw: ${toErrorMessage(err)}`);
+        }
       }
     }
   }
 
-  function subscribe(viewsChanged: () => void): () => void {
-    const ref = new WeakRef(viewsChanged);
-    subscribers.add(ref);
-    return () => {
-      subscribers.delete(ref);
-    };
-  }
-
-  return { mintJobId, openSession, subscribe };
+  return { mintJobId, openSession };
 }
 
 const PROCESS_JOB_TREE_KEY = "pi-simple-agents:job-tree";

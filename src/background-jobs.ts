@@ -431,6 +431,11 @@ export function createJobRegistry(deps: JobRegistryDeps): JobRegistry {
       settled: [],
     };
     jobs.set(id, record);
+    // Announce the birth: every live view repaints on a change, and a run that
+    // takes a while to emit its first progress event (model resolution, the
+    // first turn) — or never emits one — would otherwise stay invisible until
+    // it settles, which is already too late to show anything.
+    emitChange();
 
     // Per-job live-session sink: the run's onSessionReady/onSessionGone
     // callbacks (wired through runSingleTask/runAgentViaSdk in

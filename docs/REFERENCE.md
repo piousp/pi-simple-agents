@@ -146,7 +146,7 @@ Results are plain text with no theme markup, since they are read by the model. A
 
 ### Answering a question from a subagent
 
-A child run can stop and ask the agent that launched it a question, through a tool every child session receives: `subagent_callback`. Its `execute` **blocks the child** until the question is answered, so the answer arrives as that tool call's own result, inside the same run — no relaunch, no second task, no partial work thrown away. Its parameters are `question` (a non-empty string) and an optional `timeoutMs`, an integer from `1` to `86400000` ms with a `300000` (5 minutes) default.
+A child run can stop and ask the agent that launched it a question, through a tool every child session receives: `subagent_callback`. It is injected at startup whether or not the agent's own `tools:` list names it, and its description says so, because a child that only trusted its role file would never reach a capability the launch gave it anyway. Its `execute` **blocks the child** until the question is answered, so the answer arrives as that tool call's own result, inside the same run — no relaunch, no second task, no partial work thrown away. Its parameters are `question` (a non-empty string) and an optional `timeoutMs`, an integer from `1` to `86400000` ms with a `300000` (5 minutes) default.
 
 One question per run at a time. While a question is open, a second `subagent_callback` call in the same run returns an error instead of queueing behind the first, which is what keeps the answer unambiguous: one message from the caller answers exactly one question. The child is told so, and puts every point it needs into a single message.
 
@@ -174,7 +174,7 @@ The event stream is deduplicated before it reaches the widget: streaming deltas 
 
 ### The running-jobs widget
 
-While at least one job is running, a persistent panel appears below the editor: one line per still-running task, with its agent, the model the run uses, the activity word (see above), a truncated preview of the task, and elapsed time, ticking once a second. A sample line:
+While at least one job is running, a persistent panel appears below the editor: one line per still-running task, with its agent, the model the run uses, the activity word (see above), a truncated preview of the task, and elapsed time, ticking once a second. The line appears as soon as the job is launched, before the child's first token. A sample line:
 
 ```
 ◯ S1001 scout anthropic/claude-opus-4-8 grep Find all fetch() calls in src/  1m 23s

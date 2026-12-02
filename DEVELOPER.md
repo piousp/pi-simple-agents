@@ -1418,13 +1418,14 @@ module at all, and `extensions/index.ts` passes `treeHub.mintJobId`. The registr
 hub per test and inject its `mintJobId`, so ids stay deterministic instead of following the process
 counter.
 
-`subscribe` is how a session repaints when another session publishes: the hub notifies every
-subscriber and contains a throwing one with a warning, the same containment the registry's
-`emitChange` applies. Subscribers are held in a `WeakRef`, so a session whose teardown never runs (a
-child run that never bound extensions) cannot leave a subscriber behind that flattens the whole tree
-on every other session's progress event; a collected one is dropped on the way through. The reference
-being weak is why the wiring keeps its callback in a constant instead of an inline closure: nothing
-else would hold the closure, and the session would silently stop repainting.
+`JobTreeSession.subscribe` is how a session repaints when another session publishes: the hub notifies
+every session and contains a throwing callback with a warning, the same containment the registry's
+`emitChange` applies. The weak reference is the SESSION, never the callback: a session owns its
+callbacks strongly, so a repaint listener lives exactly as long as the session, and a session nobody
+holds is dropped whole on the way through. That shape matters because a session whose teardown never
+runs (a replaced runner the host invalidates without `session_shutdown`) must not keep flattening the
+tree on every other session's progress event, while a callback constant held only by a `WeakRef` — the
+original shape — was collected seconds after startup and left the session silently unrepainted.
 
 Repainting the widget has one path and only one: that subscriber. `onTreeChange` calls
 `widget.refresh(treeSession.listFor(jobs.list()))`, whatever session the change came from. The
@@ -1961,10 +1962,13 @@ handler, which are exactly the entry points a nested session reaches. `launchSub
 parent half: after `jobs.start()` it notes `childSessionDir(input.callerSessionFile, input.runId,
 RUN_INDEX)` under the new job's id.
 
-Repainting has one path. The hub subscriber is kept in a constant, `const onTreeChange = () =>
-widget.refresh(treeSession.listFor(jobs.list()))`, and registered once with
-`treeHub.subscribe(onTreeChange)`. The constant is not cosmetic: the hub holds subscribers in a
-`WeakRef`, so an inline closure would be collected and the session would stop repainting. That
+Repainting has one path. The callback `const onTreeChange = () => widget.refresh(treeSession.listFor(jobs.list()))`
+is registered once with `treeSession.subscribe(onTreeChange)`, and the session owns it strongly. The
+liveness does not come from the constant but from the session: `treeSession` is captured by every
+handler this factory registers (`ensureTreeAttached`, `onSettled`, `onChange`, the `/subagents`
+`list` action, `session_shutdown`), so the session stays reachable while the extension is registered,
+and the callback with it. Keep it captured that way — a hub that held the SESSION weakly no longer
+protects a bare constant, and `test/unit/repaint-gc.test.ts` is the guard. That
 subscriber covers both directions, because `publish()` notifies on every call: it is what repaints
 this session when a child publishes (the child's own `onChange` runs in the child's registry and
 never reaches this closure), and it is also what repaints the root session, which never attaches and

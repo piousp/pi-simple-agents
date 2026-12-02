@@ -476,10 +476,16 @@ export default async function (
 
   // A child session publishing its own jobs runs its own onChange, not this
   // one, so the hub is what tells this session to repaint the tree under its
-  // jobs. Held in this constant because the hub keeps subscribers weakly: an
-  // inline closure would be collected and the session would stop repainting.
-  const onTreeChange = () => widget.refresh(treeSession.listFor(jobs.list()));
-  const unsubscribeTree = treeHub.subscribe(onTreeChange);
+  // jobs. The subscription belongs to the tree session, which the handlers
+  // below keep captured, so the callback lives as long as the session does: a
+  // bare constant outlived by nothing was collected by the GC seconds after
+  // startup, and the widget stopped repainting for the rest of the run.
+  const onTreeChange = () => {
+    // No UI: nothing to paint, so skip flattening the tree on every event.
+    if (uiRef?.hasUI !== true) return;
+    widget.refresh(treeSession.listFor(jobs.list()));
+  };
+  const unsubscribeTree = treeSession.subscribe(onTreeChange);
 
   // In-memory per-session bookkeeping for /subagents retry|continue:
   // - consumedOrphanSegments: dir segments of orphaned children already

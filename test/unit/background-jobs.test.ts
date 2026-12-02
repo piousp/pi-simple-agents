@@ -78,6 +78,16 @@ test("start: returns a running snapshot with a sequential id and copied tasks", 
   assert.equal(job2.id, "S1002");
 });
 
+test("start: announces the job once, so a live view paints it before any progress event", () => {
+  const { registry, changes } = harness();
+  const job = registry.start({ runId: "r1", task: { agent: "scout", task: "find x" }, run: () => new Promise(() => {}) });
+
+  // The run has emitted nothing yet: the birth itself is what a view listens to.
+  assert.equal(changes.length, 1);
+  assert.deepEqual(changes[0].map((snapshot) => snapshot.id), [job.id]);
+  assert.equal(changes[0][0].state.status, "running");
+});
+
 // The registry is the piece that has to stand on its own in a test: its minter
 // arrives through its deps, so nothing in it may reach for the process-wide hub
 // that a child session's copy of job-tree.ts owns.

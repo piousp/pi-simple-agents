@@ -1215,11 +1215,9 @@ test("wiring: session_shutdown cancels running jobs, clears the widget, and supp
   const ctx = fakeExecuteCtx({ hasUI: true, cwd: fixture.cwd });
   (ctx.ui as any).setWidget = (_key: string, lines: string[] | undefined) => widgetCalls.push(lines);
 
-  // The fake session never fires a tool_execution_start event, so onChange
-  // (and thus the widget) never sees the job before it settles — real
-  // subagents call a tool almost immediately, which is what actually drives
-  // the widget's first paint in production. This test only needs
-  // dispose()'s own unconditional setWidget(..., undefined) clear.
+  // The launch itself already painted the job (start() announces the birth),
+  // so whatever the run left is the last lines before dispose(). This test
+  // only needs dispose()'s own unconditional setWidget(..., undefined) clear.
   await pi.tool.execute("call-3", { agent: "scout", task: "x" }, undefined, undefined, ctx);
   await waitUntil(() => resolvePrompt !== undefined); // let the chain actually reach prompt()
 
@@ -1235,6 +1233,62 @@ test("wiring: session_shutdown cancels running jobs, clears the widget, and supp
   const listCtx = fakeExecuteCtx({ cwd: fixture.cwd });
   await pi.commands.get("subagents")!.handler("list", listCtx);
   assert.match(listCtx.notifications.at(-1)!.message, /cancelled/);
+});
+
+test("wiring: the widget paints the job at launch, with no progress event from the child", async (t) => {
+  const fixture = makeAgentFixture(t);
+  const pi = makeFakePi();
+  // A run that never emits anything and never settles: the launch's own change
+  // is the only signal the widget can possibly act on.
+  const session = fakeAgentSession("never reached");
+  session.prompt = () => new Promise<void>(() => {});
+  const createSession = async () => ({ session: session as any });
+  await extensionFactory(pi as unknown as ExtensionAPI, undefined, createSession, fixture.paths);
+
+  const widgetLines: Array<string[] | undefined> = [];
+  const ctx = fakeExecuteCtx({ hasUI: true, cwd: fixture.cwd });
+  (ctx.ui as any).setWidget = (_key: string, lines: string[] | undefined) => widgetLines.push(lines);
+
+  const result = await pi.tool.execute("call-launch", { agent: "scout", task: "paint me" }, undefined, undefined, ctx);
+  const jobId = (result.details as { jobId: string }).jobId;
+
+  const painted = widgetLines.filter((lines): lines is string[] => lines !== undefined).at(-1);
+  assert.ok(painted !== undefined, `the widget received the launch: ${JSON.stringify(widgetLines)}`);
+  assert.ok(
+    painted.some((line) => line.includes(jobId)),
+    `the painted line names ${jobId}: ${JSON.stringify(painted)}`,
+  );
+
+  await pi.handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx);
+});
+
+test("wiring: after session_shutdown another session's publish never repaints the released widget", async (t) => {
+  const fixture = makeAgentFixture(t);
+  const pi = makeFakePi();
+  // The wrapper hands every factory its own hub (testTreeHub per test), so this
+  // case reuses it instead of a hub of its own.
+  const session = fakeAgentSession("never reached");
+  session.prompt = () => new Promise<void>(() => {});
+  const createSession = async () => ({ session: session as any });
+  await extensionFactory(pi as unknown as ExtensionAPI, undefined, createSession, fixture.paths);
+
+  const widgetLines: Array<string[] | undefined> = [];
+  const ctx = fakeExecuteCtx({ hasUI: true, cwd: fixture.cwd });
+  (ctx.ui as any).setWidget = (_key: string, lines: string[] | undefined) => widgetLines.push(lines);
+
+  await pi.tool.execute("call-x", { agent: "scout", task: "x" }, undefined, undefined, ctx);
+  assert.ok(widgetLines.some((lines) => lines !== undefined), "the launch painted the job");
+
+  await pi.handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx);
+  assert.equal(widgetLines.at(-1), undefined, "dispose() cleared the panel");
+  const afterShutdown = widgetLines.length;
+
+  // A change in another session is a tree change: the released session heard it
+  // before the fix (its callbacks outlived their own release by accident) and
+  // must not hear it now.
+  testTreeHub.openSession().publish([{ id: "S9999", runId: "rx", startedAt: 1_000, task: { agent: "scout", task: "t" }, progress: { agent: "scout", runningTools: [], history: [], done: false }, state: { status: "running" } }]);
+  assert.equal(widgetLines.length, afterShutdown);
+  assert.equal(widgetLines.at(-1), undefined);
 });
 
 test("wiring: agent_settled cancels still-running jobs when the session has no UI (headless safety net)", async (t) => {

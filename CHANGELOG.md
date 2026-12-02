@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.7.1
+
+- Fix: the running-jobs widget paints again. Its repaint callback was held only by a `WeakRef` in the job-tree hub, so the garbage collector took it seconds after startup and the panel stayed invisible for the rest of the session, with no error anywhere; a job tree session now owns its callbacks and the hub holds the session weakly.
+- Fix: a launched job is announced the moment it exists, so the widget paints it without waiting for the child's first progress event.
+- Fix: `subagent_callback`'s description now says the tool is injected into every subagent session at startup, whether or not the agent's own tool list names it, so a child does not discard a capability its role file never listed.
+
 ## 1.7.0
 
 - New: the job listings (`subagent_job` `list`, `/subagents list`, the running-jobs widget) show a subagent's own jobs under the job that launched it, indented two spaces per level, three levels in total, the hidden rest summed up as `… +N deeper jobs not shown`. A list carrying a nested job closes with `Indented jobs run in nested sub-sessions of your jobs, read-only from this session.`
