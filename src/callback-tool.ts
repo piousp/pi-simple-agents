@@ -35,7 +35,8 @@ export function createSubagentCallbackTool(channel: CallbackChannel): ToolDefini
       "Ask the agent that launched this subagent a question and wait for its answer. " +
       "Use it when a decision needs context or approval only the parent has, and the run cannot continue without it. " +
       "One question at a time: while a question is unanswered, a second call is refused, so put every point you need into a single message instead of asking several. " +
-      "If nobody answers before the timeout, the call returns an error and no answer: decide on your own with what you have.",
+      "If nobody answers before the timeout, the call returns an error and no answer: decide on your own with what you have. " +
+      "This tool is injected into every subagent session at startup, whether or not the agent's own tool list names it: treat it as part of the launch contract, not as an optional tool of your role.",
     parameters: Type.Object({
       question: Type.String({
         description:
