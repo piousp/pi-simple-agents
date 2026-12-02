@@ -72,10 +72,10 @@ test("publish: before attach it stores nothing and still notifies every subscrib
   let notifications = 0;
   // Registered before the counting one: a publish that lets it through proves
   // one throwing subscriber cannot silence the rest.
-  hub.subscribe(() => {
+  parent.subscribe(() => {
     throw new Error("subscriber exploded");
   });
-  hub.subscribe(() => {
+  parent.subscribe(() => {
     notifications += 1;
   });
 
@@ -96,7 +96,7 @@ test("publish: after attach the list hangs under the job that launched it, newes
   assert.equal(child.attach("dir:S1001"), true);
 
   let notifications = 0;
-  const dispose = hub.subscribe(() => {
+  const dispose = parent.subscribe(() => {
     notifications += 1;
   });
 
@@ -129,7 +129,7 @@ test("listFor: a job that left the live set stops hanging from its parent, and a
   secondChild.publish([snapshot("S2002")]);
 
   let notifications = 0;
-  hub.subscribe(() => {
+  parent.subscribe(() => {
     notifications += 1;
   });
 
@@ -156,7 +156,7 @@ test("dropChild: the job's branch leaves the list and notifies; a job with no br
   child.publish([snapshot("S2001")]);
 
   let notifications = 0;
-  hub.subscribe(() => {
+  parent.subscribe(() => {
     notifications += 1;
   });
 
@@ -186,7 +186,7 @@ test("release: the list it published leaves the parent's tree, and the release n
   child.publish([snapshot("S2001")]);
 
   let notifications = 0;
-  hub.subscribe(() => {
+  parent.subscribe(() => {
     notifications += 1;
   });
 
@@ -204,13 +204,15 @@ test("release: the notes it owns stop hanging their branches, and a second relea
   const hub = createJobTreeHub();
   const parent = hub.openSession();
   const grandChild = hub.openSession();
+  // A live witness: the session being released is not the one counting.
+  const witness = hub.openSession();
   parent.noteChild("S1001", "dir:S1001");
   grandChild.attach("dir:S1001");
   grandChild.publish([snapshot("S2001")]);
   assert.deepEqual(parent.listFor([snapshot("S1001")]).map((node) => node.id), ["S1001", "S2001"]);
 
   let notifications = 0;
-  hub.subscribe(() => {
+  witness.subscribe(() => {
     notifications += 1;
   });
 
@@ -231,10 +233,10 @@ test("subscribe: the returned dispose stops the notifications it was part of", (
   const session = hub.openSession();
 
   let counted = 0;
-  const disposeThrowing = hub.subscribe(() => {
+  const disposeThrowing = session.subscribe(() => {
     throw new Error("subscriber exploded");
   });
-  const disposeCounted = hub.subscribe(() => {
+  const disposeCounted = session.subscribe(() => {
     counted += 1;
   });
 
@@ -251,6 +253,51 @@ test("subscribe: the returned dispose stops the notifications it was part of", (
   session.publish([snapshot("S2003")]);
   assert.equal(counted, 1);
   assert.equal(warnings.mock.calls.length, 2);
+});
+
+test("subscribe: a live session hears another session's publish, and release stops the hearing", () => {
+  const hub = createJobTreeHub();
+  const witness = hub.openSession();
+  const other = hub.openSession();
+
+  let notifications = 0;
+  witness.subscribe(() => {
+    notifications += 1;
+  });
+
+  other.publish([snapshot("S2001")]);
+  assert.equal(notifications, 1);
+
+  // Release clears the session's callbacks and takes it out of the registry
+  // before anything else: nothing can repaint a session that is closing.
+  witness.release();
+  other.publish([snapshot("S2002")]);
+  assert.equal(notifications, 1);
+});
+
+test("release: the release's own change reaches the other sessions but never the releasing one", () => {
+  const hub = createJobTreeHub();
+  const parent = hub.openSession();
+  const child = hub.openSession();
+  const witness = hub.openSession();
+  parent.noteChild("S1001", "dir:S1001");
+  child.attach("dir:S1001");
+  child.publish([snapshot("S2001")]);
+
+  let releasing = 0;
+  let hearing = 0;
+  parent.subscribe(() => {
+    releasing += 1;
+  });
+  witness.subscribe(() => {
+    hearing += 1;
+  });
+
+  // Dropping the branch is a change the rest of the tree must hear about —
+  // the panel of the session that released it was cleared right before.
+  parent.release();
+  assert.equal(releasing, 0);
+  assert.equal(hearing, 1);
 });
 
 // --- flattenJobTree: own jobs ---

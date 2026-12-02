@@ -174,7 +174,7 @@ The event stream is deduplicated before it reaches the widget: streaming deltas 
 
 ### The running-jobs widget
 
-While at least one job is running, a persistent panel appears below the editor: one line per still-running task, with its agent, the model the run uses, the activity word (see above), a truncated preview of the task, and elapsed time, ticking once a second. A sample line:
+While at least one job is running, a persistent panel appears below the editor: one line per still-running task, with its agent, the model the run uses, the activity word (see above), a truncated preview of the task, and elapsed time, ticking once a second. The line appears as soon as the job is launched, before the child's first token. A sample line:
 
 ```
 ◯ S1001 scout anthropic/claude-opus-4-8 grep Find all fetch() calls in src/  1m 23s
