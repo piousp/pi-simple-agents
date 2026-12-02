@@ -198,26 +198,25 @@ export function buildHelpText(): string {
   ].join("\n");
 }
 
-// Two spaces per level below this session's own jobs, which carry no depth and
-// therefore no indent.
-function nodeIndent(depth: number | undefined): string {
-  return "  ".repeat((depth ?? 1) - 1);
+// Two spaces per level below this session's own jobs, which sit at level 1 and
+// therefore carry no indent.
+function nodeIndent(level: number): string {
+  return "  ".repeat(level - 1);
 }
 
-// One node's block: shifted to its level, and dimmed whole when the job belongs
-// to another session's tree (the read-only part of the list).
+// One node's block: shifted to its level, and dimmed whole when the job sits
+// below this session's own jobs (the read-only part of the list).
 function jobNodeBlock(node: JobNode, block: string, theme: ProgressTheme): string {
-  const indent = nodeIndent(node.depth);
+  const indent = nodeIndent(node.level);
   const indented = block.split("\n").map((line) => indent + line).join("\n");
-  return node.foreign ? theme.fg("dim", indented) : indented;
+  return node.level > 1 ? theme.fg("dim", indented) : indented;
 }
 
-// The jobs the list could not show under a node at the depth limit: one dim
+// The jobs the list could not show below a node at the depth limit: one dim
 // line, at the indent those hidden children would have taken.
-function deeperLine(node: JobNode, theme: ProgressTheme): string | undefined {
-  const hidden = node.deeper ?? 0;
-  if (hidden === 0) return undefined;
-  return theme.fg("dim", `${nodeIndent((node.depth ?? 1) + 1)}\u2026 +${hidden} deeper jobs not shown`);
+function hiddenLine(node: JobNode, theme: ProgressTheme): string | undefined {
+  if (node.hidden === undefined) return undefined;
+  return theme.fg("dim", `${nodeIndent(node.level + 1)}\u2026 +${node.hidden} deeper jobs not shown`);
 }
 
 // Full status listing for the `/subagents list` command. Takes jobs in whatever
@@ -228,10 +227,10 @@ export function buildJobListText(jobs: readonly JobNode[], now: number, theme: P
   const blocks: string[] = [];
   for (const job of jobs) {
     blocks.push(jobNodeBlock(job, buildJobListEntry(job, now, theme), theme));
-    const deeper = deeperLine(job, theme);
-    if (deeper !== undefined) blocks.push(deeper);
+    const hidden = hiddenLine(job, theme);
+    if (hidden !== undefined) blocks.push(hidden);
   }
-  if (jobs.some((job) => job.foreign)) blocks.push(NESTED_JOBS_NOTE);
+  if (jobs.some((job) => job.level > 1)) blocks.push(NESTED_JOBS_NOTE);
   return blocks.join("\n");
 }
 

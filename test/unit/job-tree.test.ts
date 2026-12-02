@@ -54,21 +54,20 @@ test("attach: claims a child dir only while a note waits for it, and a repeat cl
   assert.equal(child.attach("dir:S1001"), true);
   assert.equal(child.attach("dir:S1001"), true);
 
-  // The handshake already happened: a note swept afterwards must not un-attach
-  // the session that won it.
-  parent.sweepNotes(new Set());
+  // The handshake already happened: a sweep that drops the note afterwards must
+  // not un-attach the session that won it.
+  parent.listFor([snapshot("S1002")]);
   assert.equal(child.attach("dir:S1001"), true);
 });
 
 // --- publish ---
 
-test("publish: stores the last list for the attached dir and notifies every subscriber", (t) => {
+test("publish: before attach it stores nothing and still notifies every subscriber", (t) => {
   const warnings = t.mock.method(console, "warn", () => {});
   const hub = createJobTreeHub();
   const parent = hub.openSession();
   parent.noteChild("S1001", "dir:S1001");
   const child = hub.openSession();
-  assert.equal(child.attach("dir:S1001"), true);
 
   let notifications = 0;
   // Registered before the counting one: a publish that lets it through proves
@@ -76,105 +75,197 @@ test("publish: stores the last list for the attached dir and notifies every subs
   hub.subscribe(() => {
     throw new Error("subscriber exploded");
   });
+  hub.subscribe(() => {
+    notifications += 1;
+  });
+
+  child.publish([snapshot("S2001")]);
+
+  assert.equal(notifications, 1);
+  assert.equal(warnings.mock.calls.length, 1);
+  // Nothing was stored, so the handshake that follows finds no list behind it.
+  assert.equal(child.attach("dir:S1001"), true);
+  assert.deepEqual(parent.listFor([snapshot("S1001")]).map((node) => node.id), ["S1001"]);
+});
+
+test("publish: after attach the list hangs under the job that launched it, newest first", () => {
+  const hub = createJobTreeHub();
+  const parent = hub.openSession();
+  parent.noteChild("S1001", "dir:S1001");
+  const child = hub.openSession();
+  assert.equal(child.attach("dir:S1001"), true);
+
+  let notifications = 0;
   const dispose = hub.subscribe(() => {
     notifications += 1;
   });
 
   child.publish([snapshot("S2001")]);
-  const latest = [snapshot("S2002")];
-  child.publish(latest);
+  child.publish([snapshot("S2002"), snapshot("S2003")]);
 
   assert.equal(notifications, 2);
-  assert.equal(warnings.mock.calls.length, 2);
-  assert.deepEqual(parent.links().snapshotsOf("dir:S1001"), latest);
+  const nodes = parent.listFor([snapshot("S1001")]);
+  assert.deepEqual(nodes.map((node) => node.id), ["S1001", "S2002", "S2003"]);
+  assert.deepEqual(nodes.map((node) => node.level), [1, 2, 2]);
 
   dispose();
-  child.publish([snapshot("S2003")]);
+  child.publish([snapshot("S2004")]);
   assert.equal(notifications, 2);
 });
 
-// --- publish before attach ---
+// --- listFor: the sweep of notes ---
 
-test("publish: before a successful attach it stores nothing and notifies nobody", () => {
+test("listFor: a job that left the live set stops hanging from its parent, and another session's notes stay", () => {
   const hub = createJobTreeHub();
+  const parent = hub.openSession();
+  const sibling = hub.openSession();
+  const firstChild = hub.openSession();
+  const secondChild = hub.openSession();
+  parent.noteChild("S1001", "dir:S1001");
+  sibling.noteChild("S1002", "dir:S1002");
+  firstChild.attach("dir:S1001");
+  firstChild.publish([snapshot("S2001")]);
+  secondChild.attach("dir:S1002");
+  secondChild.publish([snapshot("S2002")]);
+
   let notifications = 0;
   hub.subscribe(() => {
     notifications += 1;
   });
-  const parent = hub.openSession();
-  parent.noteChild("S1001", "dir:S1001");
-  const child = hub.openSession();
 
-  child.publish([snapshot("S2001")]);
+  assert.deepEqual(parent.listFor([snapshot("S1001")]).map((node) => node.id), ["S1001", "S2001"]);
   assert.equal(notifications, 0);
 
-  assert.equal(child.attach("dir:S1001"), true);
-  assert.equal(child.links().snapshotsOf("dir:S1001"), undefined);
-  assert.equal(notifications, 0);
+  // S1001 is gone from the live set, so the sweep drops its note and notifies.
+  assert.deepEqual(parent.listFor([]).map((node) => node.id), []);
+  assert.equal(notifications, 1);
+
+  // Another session's notes are not this sweep's to drop.
+  assert.deepEqual(sibling.listFor([snapshot("S1002")]).map((node) => node.id), ["S1002", "S2002"]);
+  assert.equal(notifications, 1);
 });
 
-// --- sweepNotes ---
+// --- dropChild ---
 
-test("sweepNotes: drops the notes of jobs that left the live set and keeps the rest", () => {
+test("dropChild: the job's branch leaves the list and notifies; a job with no branch notifies nobody", () => {
   const hub = createJobTreeHub();
   const parent = hub.openSession();
-  const sibling = hub.openSession();
-  parent.noteChild("S1001", "dir:a");
-  parent.noteChild("S1002", "dir:b");
-  sibling.noteChild("S1003", "dir:c");
+  const child = hub.openSession();
+  parent.noteChild("S1001", "dir:S1001");
+  child.attach("dir:S1001");
+  child.publish([snapshot("S2001")]);
 
-  parent.sweepNotes(new Set(["S1002"]));
+  let notifications = 0;
+  hub.subscribe(() => {
+    notifications += 1;
+  });
 
-  assert.equal(parent.links().childDirOf("S1001"), undefined);
-  assert.equal(parent.links().childDirOf("S1002"), "dir:b");
-  // Another session's notes are not this sweep's to drop.
-  assert.equal(sibling.links().childDirOf("S1003"), "dir:c");
+  assert.deepEqual(parent.listFor([snapshot("S1001")]).map((node) => node.id), ["S1001", "S2001"]);
+  assert.equal(notifications, 0);
+
+  parent.dropChild("S9999");
+  assert.equal(notifications, 0);
+
+  parent.dropChild("S1001");
+  assert.equal(notifications, 1);
+  assert.deepEqual(parent.listFor([snapshot("S1001")]).map((node) => node.id), ["S1001"]);
+
+  // The note is gone, so there is nothing left to drop.
+  parent.dropChild("S1001");
+  assert.equal(notifications, 1);
 });
 
 // --- release ---
 
-test("release: clears the session's notes, its attachment and what it published", () => {
+test("release: the list it published leaves the parent's tree, and the release notifies", () => {
   const hub = createJobTreeHub();
+  const parent = hub.openSession();
+  const child = hub.openSession();
+  parent.noteChild("S1001", "dir:S1001");
+  child.attach("dir:S1001");
+  child.publish([snapshot("S2001")]);
+
   let notifications = 0;
   hub.subscribe(() => {
     notifications += 1;
   });
-  const parent = hub.openSession();
-  const child = hub.openSession();
-  parent.noteChild("S1001", "dir:S1001");
-  child.noteChild("S1002", "dir:S1002");
-  assert.equal(child.attach("dir:S1002"), true);
-  const first = [snapshot("S2001")];
-  child.publish(first);
-  assert.equal(notifications, 1);
+
+  assert.deepEqual(parent.listFor([snapshot("S1001")]).map((node) => node.id), ["S1001", "S2001"]);
 
   child.release();
 
-  assert.equal(child.links().childDirOf("S1002"), undefined);
-  // Another session's notes are not this release's to drop.
-  assert.equal(parent.links().childDirOf("S1001"), "dir:S1001");
-
-  child.publish([snapshot("S2002")]);
   assert.equal(notifications, 1);
   // The parent's note still names this dir, so what was published here is what
   // must not survive: an empty branch under a live parent job otherwise stays.
-  assert.equal(parent.links().snapshotsOf("dir:S1002"), undefined);
+  assert.deepEqual(parent.listFor([snapshot("S1001")]).map((node) => node.id), ["S1001"]);
 });
 
-// --- flattenJobTree: own jobs (T8, written before T7 so its red is real) ---
+test("release: the notes it owns stop hanging their branches, and a second release notifies nobody", () => {
+  const hub = createJobTreeHub();
+  const parent = hub.openSession();
+  const grandChild = hub.openSession();
+  parent.noteChild("S1001", "dir:S1001");
+  grandChild.attach("dir:S1001");
+  grandChild.publish([snapshot("S2001")]);
+  assert.deepEqual(parent.listFor([snapshot("S1001")]).map((node) => node.id), ["S1001", "S2001"]);
 
-test("flattenJobTree: an own job with no subtree carries no depth, foreign or deeper key", () => {
+  let notifications = 0;
+  hub.subscribe(() => {
+    notifications += 1;
+  });
+
+  parent.release();
+
+  assert.equal(notifications, 1);
+  assert.deepEqual(parent.listFor([snapshot("S1001")]).map((node) => node.id), ["S1001"]);
+
+  parent.release();
+  assert.equal(notifications, 1);
+});
+
+// --- subscribe ---
+
+test("subscribe: the returned dispose stops the notifications it was part of", (t) => {
+  const warnings = t.mock.method(console, "warn", () => {});
+  const hub = createJobTreeHub();
+  const session = hub.openSession();
+
+  let counted = 0;
+  const disposeThrowing = hub.subscribe(() => {
+    throw new Error("subscriber exploded");
+  });
+  const disposeCounted = hub.subscribe(() => {
+    counted += 1;
+  });
+
+  session.publish([snapshot("S2001")]);
+  assert.equal(counted, 1);
+  assert.equal(warnings.mock.calls.length, 1);
+
+  disposeCounted();
+  session.publish([snapshot("S2002")]);
+  assert.equal(counted, 1);
+  assert.equal(warnings.mock.calls.length, 2);
+
+  disposeThrowing();
+  session.publish([snapshot("S2003")]);
+  assert.equal(counted, 1);
+  assert.equal(warnings.mock.calls.length, 2);
+});
+
+// --- flattenJobTree: own jobs ---
+
+test("flattenJobTree: an own job is level 1 and carries no hidden key", () => {
   const nodes = flattenJobTree([snapshot("S1001"), snapshot("S1002")], linksOf({}));
 
   assert.deepEqual(nodes.map((node) => node.id), ["S1001", "S1002"]);
   for (const node of nodes) {
-    assert.equal(Object.hasOwn(node, "depth"), false);
-    assert.equal(Object.hasOwn(node, "foreign"), false);
-    assert.equal(Object.hasOwn(node, "deeper"), false);
+    assert.equal(node.level, 1);
+    assert.equal(Object.hasOwn(node, "hidden"), false);
   }
 });
 
-// --- flattenJobTree: nesting (T7) ---
+// --- flattenJobTree: nesting ---
 
 test("flattenJobTree: a child session's jobs hang under their parent, newest first, cut at maxDepth", () => {
   const parent = snapshot("S1001");
@@ -191,22 +282,28 @@ test("flattenJobTree: a child session's jobs hang under their parent, newest fir
 
   const nodes = flattenJobTree([parent, other], links, MAX_LIST_DEPTH);
   assert.deepEqual(nodes.map((node) => node.id), ["S1001", "S1003", "S1005", "S1004", "S1002"]);
-  assert.deepEqual(nodes.slice(1, 4).map((node) => node.depth), [2, 3, 2]);
-  assert.equal(nodes[1].foreign, true);
-  assert.equal(nodes[2].foreign, true);
+  assert.deepEqual(nodes.map((node) => node.level), [1, 2, 3, 2, 1]);
   // The level-3 node owns the cut, so its one child stays out.
-  assert.equal(nodes[2].deeper, 1);
-  // MAX_LIST_DEPTH is the default depth.
+  assert.equal(nodes[2].hidden, 1);
+  // MAX_LIST_DEPTH is the default level limit.
   assert.deepEqual(flattenJobTree([parent, other], links), nodes);
 
   // Cutting at 2 keeps the grandchildren out of the list and counts them on the
   // node that owns the cut level — every level below, not just the next one.
   const cut = flattenJobTree([parent], links, 2);
   assert.deepEqual(cut.map((node) => node.id), ["S1001", "S1003", "S1004"]);
-  assert.equal(cut[1].deeper, 2);
+  assert.equal(cut[1].hidden, 2);
 });
 
-// --- flattenJobTree: cycles (T9) ---
+test("flattenJobTree: hidden is absent from a node that has nothing under the cut", () => {
+  const nodes = flattenJobTree([snapshot("S1001")], linksOf({ S1001: [snapshot("S1002")] }), MAX_LIST_DEPTH);
+
+  assert.deepEqual(nodes.map((node) => node.level), [1, 2]);
+  assert.equal(Object.hasOwn(nodes[0], "hidden"), false);
+  assert.equal(Object.hasOwn(nodes[1], "hidden"), false);
+});
+
+// --- flattenJobTree: cycles ---
 
 test("flattenJobTree: a cycle in the links terminates and never repeats a job", () => {
   const first = snapshot("S1001");

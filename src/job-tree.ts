@@ -11,9 +11,10 @@ interface JobTreeNote {
 }
 
 export interface JobNode extends JobSnapshot {
-  readonly depth?: number;
-  readonly foreign?: boolean;
-  readonly deeper?: number;
+  /** Levels from this session's own job: 1 for a job this session launched, 2 and up for the nested ones. */
+  readonly level: number;
+  /** Jobs left out below MAX_LIST_DEPTH under this node; omitted when none. */
+  readonly hidden?: number;
 }
 
 export interface JobTreeLinks {
@@ -21,12 +22,21 @@ export interface JobTreeLinks {
   snapshotsOf(childDir: string): readonly JobSnapshot[] | undefined;
 }
 
+/**
+ * A session's view of the job tree. The calls are ordered, and the order is not
+ * enforced: the parent writes the note of a job it launched with noteChild
+ * before that job's session calls attach, and attach comes before that
+ * session's first publish. A publish before a successful attach is discarded,
+ * so its list is lost without an error.
+ */
 export interface JobTreeSession {
   noteChild(jobId: string, childDir: string): void;
   attach(childDir: string | undefined): boolean;
   publish(list: readonly JobSnapshot[]): void;
-  links(): JobTreeLinks;
-  sweepNotes(liveJobIds: ReadonlySet<string>): void;
+  /** What this session's views show: its own jobs plus everything its child sessions published under them. Sweeps the notes of jobs that are gone, so callers stay pure. */
+  listFor(own: readonly JobSnapshot[]): readonly JobNode[];
+  /** Drops a job's branch once the job that launched it is done: the note and whatever that child session published. */
+  dropChild(jobId: string): void;
   release(): void;
 }
 
@@ -62,12 +72,12 @@ function childSnapshots(links: JobTreeLinks, jobId: string): readonly JobSnapsho
   return links.snapshotsOf(childDir) ?? [];
 }
 
-function nodeOf(job: JobSnapshot, depth: number): JobNode {
-  return depth === 1 ? job : { ...job, depth, foreign: true };
+function nodeOf(job: JobSnapshot, level: number): JobNode {
+  return { ...job, level };
 }
 
-function withDeeper(node: JobNode, deeper: number): JobNode {
-  return deeper === 0 ? node : { ...node, deeper };
+function withHidden(node: JobNode, hidden: number): JobNode {
+  return hidden === 0 ? node : { ...node, hidden };
 }
 
 // Everything the cut leaves out, counted through every level below it: the
@@ -83,20 +93,20 @@ function hiddenJobs(state: FlattenState, jobs: readonly JobSnapshot[], visited: 
   return hidden;
 }
 
-function appendJobNode(state: FlattenState, job: JobSnapshot, depth: number): void {
+function appendJobNode(state: FlattenState, job: JobSnapshot, level: number): void {
   const children = childSnapshots(state.links, job.id);
-  const atLimit = depth >= state.maxDepth;
+  const atLimit = level >= state.maxDepth;
   if (atLimit) {
-    state.nodes.push(withDeeper(nodeOf(job, depth), hiddenJobs(state, children, new Set(state.seen))));
+    state.nodes.push(withHidden(nodeOf(job, level), hiddenJobs(state, children, new Set(state.seen))));
     return;
   }
-  state.nodes.push(nodeOf(job, depth));
+  state.nodes.push(nodeOf(job, level));
   for (const child of children) {
     // A job reaches the list once: a child dir that points back at a job
     // already placed (a cycle) neither repeats it nor keeps the walk going.
     if (state.seen.has(child.id)) continue;
     state.seen.add(child.id);
-    appendJobNode(state, child, depth + 1);
+    appendJobNode(state, child, level + 1);
   }
 }
 
@@ -104,16 +114,40 @@ export function createJobTreeHub(firstJobNumber: number = FIRST_JOB_NUMBER): Job
   let nextJobNumber = firstJobNumber;
   const notes = new Map<string, JobTreeNote>();
   const published = new Map<string, readonly JobSnapshot[]>();
-  const subscribers = new Set<() => void>();
+  // Weak: a session whose teardown never runs (a run with no extension binding)
+  // must not leave a subscriber that flattens the whole tree on every other
+  // session's progress event.
+  const subscribers = new Set<WeakRef<() => void>>();
 
+  // "S" for "subagent job"; four digits so ids read as a stable-width label
+  // (S1001, S1002, ...) rather than a counter that looks like an array index.
+  // One counter per process is what keeps a parent and its child sessions from
+  // minting the same id out of their own registries.
   function mintJobId(): string {
     const jobId = `S${nextJobNumber}`;
     nextJobNumber += 1;
     return jobId;
   }
 
+  const links: JobTreeLinks = {
+    childDirOf: (jobId) => notes.get(jobId)?.childDir,
+    snapshotsOf: (childDir) => published.get(childDir),
+  };
+
   function openSession(): JobTreeSession {
     let attachedDir: string | undefined;
+
+    // The notes of other sessions belong to the sweep those sessions run: this
+    // live set never named their jobs in the first place.
+    function sweep(liveJobIds: ReadonlySet<string>): boolean {
+      let dropped = false;
+      for (const [jobId, note] of notes) {
+        if (note.owner !== session || liveJobIds.has(jobId)) continue;
+        notes.delete(jobId);
+        dropped = true;
+      }
+      return dropped;
+    }
 
     const session: JobTreeSession = {
       noteChild: (jobId, childDir) => {
@@ -127,29 +161,30 @@ export function createJobTreeHub(firstJobNumber: number = FIRST_JOB_NUMBER): Job
         return true;
       },
       publish: (list) => {
-        const childDir = attachedDir;
-        if (childDir === undefined) return;
-        published.set(childDir, list);
+        if (attachedDir !== undefined) published.set(attachedDir, list);
         notifyViewsChanged();
       },
-      links: () => ({ childDirOf: (jobId) => notes.get(jobId)?.childDir, snapshotsOf: (childDir) => published.get(childDir) }),
-      sweepNotes: (liveJobIds) => {
-        for (const [jobId, note] of notes) {
-          // The notes of other sessions belong to the sweep those sessions run:
-          // this live set never named their jobs in the first place.
-          if (note.owner !== session || liveJobIds.has(jobId)) continue;
-          notes.delete(jobId);
-        }
+      listFor: (own) => {
+        if (sweep(new Set(own.map((job) => job.id)))) notifyViewsChanged();
+        return flattenJobTree(own, links);
+      },
+      dropChild: (jobId) => {
+        const note = notes.get(jobId);
+        if (note === undefined) return;
+        notes.delete(jobId);
+        published.delete(note.childDir);
+        notifyViewsChanged();
       },
       release: () => {
-        for (const [jobId, note] of notes) {
-          if (note.owner === session) notes.delete(jobId);
-        }
+        let dropped = sweep(new Set());
         // The parent's note outlives this session (it belongs to the parent),
         // so what was published is what has to go: a note pointing at a dead
         // session's leftovers would keep an empty branch in the parent's tree.
-        if (attachedDir !== undefined) published.delete(attachedDir);
-        attachedDir = undefined;
+        if (attachedDir !== undefined) {
+          dropped = published.delete(attachedDir) || dropped;
+          attachedDir = undefined;
+        }
+        if (dropped) notifyViewsChanged();
       },
     };
     return session;
@@ -164,9 +199,14 @@ export function createJobTreeHub(firstJobNumber: number = FIRST_JOB_NUMBER): Job
 
   // One throwing subscriber must not keep the others from repainting, nor
   // break the publish that fired it (same containment as the job registry's
-  // emitChange).
+  // emitChange). A collected subscriber is dropped on the way through.
   function notifyViewsChanged(): void {
-    for (const subscriber of subscribers) {
+    for (const ref of subscribers) {
+      const subscriber = ref.deref();
+      if (subscriber === undefined) {
+        subscribers.delete(ref);
+        continue;
+      }
       try {
         subscriber();
       } catch (err) {
@@ -176,9 +216,10 @@ export function createJobTreeHub(firstJobNumber: number = FIRST_JOB_NUMBER): Job
   }
 
   function subscribe(viewsChanged: () => void): () => void {
-    subscribers.add(viewsChanged);
+    const ref = new WeakRef(viewsChanged);
+    subscribers.add(ref);
     return () => {
-      subscribers.delete(viewsChanged);
+      subscribers.delete(ref);
     };
   }
 

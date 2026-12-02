@@ -18,7 +18,7 @@ import { createJobWidget } from "../src/job-widget.ts";
 import { buildJobListText, buildJobStatusText, buildSubagentSessionText, buildSubagentStatusText, buildHelpText, parseSubagentsCommand, describeCancelResult, describeInjectResult, describeClearResult, jobNotFoundText, NO_JOBS_TEXT, resolveAutoTarget, resolveActiveTarget, ambiguousJobsText, buildRelaunchCandidatesText, buildRelaunchResultText, resolveRelaunchTarget, relaunchNotFoundText, notContinuableText, consumedOrphanText, noTaskText, agentNameNotOnDiskText, isConsumedOrphan, outOfRangeRelaunchFields, NO_RETRYABLE_RUNS_TEXT, NO_CONTINUABLE_RUNS_TEXT, type SubagentStatusAccumulator, type RelaunchKind } from "../src/job-view.ts";
 import { addUsageToTotals, buildSubagentSessionReport, buildRelaunchCandidates, type ReconcileFs, type SessionEntry, type SubagentRelaunchCandidate } from "../src/session-reconcile.ts";
 import { childSessionDir, expectedChildSessionFile, runIdDirName } from "../src/subagent-session.ts";
-import { flattenJobTree, processJobTree, type JobNode } from "../src/job-tree.ts";
+import { processJobTree, type JobTreeHub } from "../src/job-tree.ts";
 import type { AgentConfig } from "../src/agents.ts";
 import { createPeekManager } from "../src/peek-window.ts";
 import { createFileSessionHistory, resolveSessionHistoryFile, type SessionHistory } from "../src/session-history.ts";
@@ -321,6 +321,11 @@ export default async function (
   // execute, or nested-loader time. Always undefined in production, where
   // the real paths above apply. Mirrors createSessionOverride above.
   pathsOverride?: AgentRegistryPaths,
+  // Test seam only: the process-wide job tree this instance takes part in,
+  // substituted so a test's notes, published lists and subscribers cannot
+  // outlive the test that created them. Always undefined in production, where
+  // processJobTree() is the single hub the whole process shares.
+  treeHubOverride?: JobTreeHub,
 ): Promise<void> {
   const agentsDir = pathsOverride?.agentsDir ?? AGENTS_DIR;
   const userSettingsPath = pathsOverride?.userSettingsPath ?? USER_SETTINGS_PATH;
@@ -411,15 +416,8 @@ export default async function (
   // for the jobs it launches, and the views its child sessions publish under
   // them. processJobTree(), not a module-level hub: a parent session and its
   // subagent sessions each load their own copy of this module.
-  const treeHub = processJobTree();
+  const treeHub = treeHubOverride ?? processJobTree();
   const treeSession = treeHub.openSession();
-
-  // What this session shows, in order: its own jobs, then every nested job the
-  // child sessions published under them.
-  function listedJobs(own: readonly JobSnapshot[]): readonly JobNode[] {
-    treeSession.sweepNotes(new Set(own.map((job) => job.id)));
-    return flattenJobTree(own, treeSession.links());
-  }
 
   // The child half of the handshake: this session claims the directory its
   // parent noted for it and publishes what it has, once — a repeat call
@@ -449,6 +447,7 @@ export default async function (
 
   const jobs = createJobRegistry({
     now: Date.now,
+    mintJobId: treeHub.mintJobId,
     onSettled: (job) => {
       deliverJobResult(pi, job);
       // setStatus is a no-op outside the TUI (the host's non-interactive UI
@@ -459,11 +458,14 @@ export default async function (
       const usage = "result" in job.state ? job.state.result.usage : undefined;
       addUsageToTotals(statusAcc, usage);
       uiRef?.ui?.setStatus(STATUS_KEY, buildSubagentStatusText(statusAcc));
+      // The branch belongs to this job: its child session is done once the job
+      // settles, and a child run that never bound extensions emits no
+      // session_shutdown of its own.
+      treeSession.dropChild(job.id);
     },
-    onChange: (list) => {
-      widget.refresh(listedJobs(list));
-      treeSession.publish(list);
-    },
+    // publish notifies this session too, so the widget repaints once, through
+    // the hub subscriber below, whatever session the change came from.
+    onChange: (list) => treeSession.publish(list),
     // Fired synchronously when a child opens a question: the message wakes the
     // coordinator's turn so it can answer with subagent_job steer, instead of
     // the child blocking until its own timeout goes by.
@@ -474,8 +476,10 @@ export default async function (
 
   // A child session publishing its own jobs runs its own onChange, not this
   // one, so the hub is what tells this session to repaint the tree under its
-  // jobs. The widget's dedupe absorbs the notifications it already applied.
-  const unsubscribeTree = treeHub.subscribe(() => widget.refresh(listedJobs(jobs.list())));
+  // jobs. Held in this constant because the hub keeps subscribers weakly: an
+  // inline closure would be collected and the session would stop repainting.
+  const onTreeChange = () => widget.refresh(treeSession.listFor(jobs.list()));
+  const unsubscribeTree = treeHub.subscribe(onTreeChange);
 
   // In-memory per-session bookkeeping for /subagents retry|continue:
   // - consumedOrphanSegments: dir segments of orphaned children already
@@ -712,7 +716,7 @@ export default async function (
     ctx: JobActionContext,
   ): Promise<JobActionText> {
     if (action === "list") {
-      return { text: buildJobListText(listedJobs(jobs.list()), Date.now(), ctx.theme), level: "info" };
+      return { text: buildJobListText(treeSession.listFor(jobs.list()), Date.now(), ctx.theme), level: "info" };
     }
     if (action === "status") {
       let job: JobSnapshot;

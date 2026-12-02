@@ -11,6 +11,7 @@ import {
   type LiveSessionSink,
   type SettledJob,
 } from "../../src/background-jobs.ts";
+import fs from "node:fs";
 import type { AgentRunResult } from "../../src/run.ts";
 import { createJobTreeHub } from "../../src/job-tree.ts";
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
@@ -57,9 +58,8 @@ function harness(maxRecent?: number): Harness {
     onSettled: (job) => settled.push(job),
     onChange: (jobs) => changes.push(jobs),
     maxRecent,
-    // One hub per harness: the default minter counts for the whole process, so
-    // a registry built here would mint ids that depend on what the other tests
-    // already launched.
+    // One hub per harness: the shared process hub's counter depends on what the
+    // other tests already launched, so a fresh one keeps these ids known.
     mintJobId: createJobTreeHub().mintJobId,
   });
   return { registry, settled, changes, clock };
@@ -78,22 +78,45 @@ test("start: returns a running snapshot with a sequential id and copied tasks", 
   assert.equal(job2.id, "S1002");
 });
 
+// The registry is the piece that has to stand on its own in a test: its minter
+// arrives through its deps, so nothing in it may reach for the process-wide hub
+// that a child session's copy of job-tree.ts owns.
+test("registry: takes its ids from the injected minter, with no process-wide hub behind it", () => {
+  const source = fs.readFileSync(new URL("../../src/background-jobs.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(source, /import[^;]*from "\.\/job-tree\.ts"/);
+});
+
 // Two registries of one process are what a parent session and its subagent
-// session hold, so one id space has to cover both: a per-registry counter
-// hands the same id to two different jobs.
-test("start: two registries of the same process never mint the same id", () => {
-  // No mintJobId on purpose: the default is the process-wide counter, and how
-  // far it has already counted is not something this test can know, so only
-  // "well-formed and distinct" is asserted.
-  const deps = { now: () => 1_000, onSettled: () => {}, onChange: () => {} };
+// session hold, so both take their minter from the same hub: one id space has
+// to cover both, or two different jobs end up with the same id.
+test("start: two registries on one hub's minter never mint the same id", () => {
+  const shared = createJobTreeHub();
+  const deps = { now: () => 1_000, onSettled: () => {}, onChange: () => {}, mintJobId: shared.mintJobId };
   const first = createJobRegistry(deps);
   const second = createJobRegistry(deps);
   const jobA = first.start({ runId: "r1", task: { agent: "scout", task: "x" }, run: () => new Promise(() => {}) });
   const jobB = second.start({ runId: "r2", task: { agent: "scout", task: "y" }, run: () => new Promise(() => {}) });
 
-  assert.match(jobA.id, /^S\d+$/);
-  assert.match(jobB.id, /^S\d+$/);
-  assert.notEqual(jobA.id, jobB.id);
+  assert.deepEqual([jobA.id, jobB.id], ["S1001", "S1002"]);
+
+  first.shutdown();
+  second.shutdown();
+});
+
+// A registry built on its own hub's minter counts from that hub alone: this is
+// what keeps a test's ids independent of the process and of the other tests.
+test("start: a registry on its own hub's minter counts from that hub, isolated from another hub", () => {
+  const hubA = createJobTreeHub();
+  const hubB = createJobTreeHub();
+  const first = createJobRegistry({ now: () => 1_000, onSettled: () => {}, onChange: () => {}, mintJobId: hubA.mintJobId });
+  const second = createJobRegistry({ now: () => 1_000, onSettled: () => {}, onChange: () => {}, mintJobId: hubB.mintJobId });
+  const launch = (registry: JobRegistry, runId: string) => registry.start({ runId, task: { agent: "scout", task: "x" }, run: () => new Promise(() => {}) });
+
+  assert.equal(launch(first, "r1").id, "S1001");
+  // The second hub's counter never saw the first registry's id, so it starts
+  // over: ids of one id space are not ids of another.
+  assert.equal(launch(second, "r1").id, "S1001");
+  assert.equal(launch(first, "r2").id, "S1002");
 
   first.shutdown();
   second.shutdown();
@@ -615,6 +638,7 @@ test("hook errors: onSettled throwing does not break state and does not surface 
       throw new Error("listener boom");
     },
     onChange: () => {},
+    mintJobId: createJobTreeHub().mintJobId,
   });
   const job = registry.start({ runId: "r1", task: { agent: "scout", task: "x" }, run: () => Promise.resolve(sampleRunResult("scout", "x")) });
   await registry.whenIdle();
@@ -631,6 +655,7 @@ test("hook errors: onChange throwing does not break state and warns once per occ
     onChange: () => {
       throw new Error("onChange boom");
     },
+    mintJobId: createJobTreeHub().mintJobId,
   });
   const job = registry.start({ runId: "r1", task: { agent: "scout", task: "x" }, run: () => Promise.resolve(sampleRunResult("scout", "x")) });
   await registry.whenIdle();
@@ -1088,6 +1113,7 @@ test("onQuestion: fires once per opened question, is silent on a refused ask, an
       seen.push({ id: job.id, question, pending: job.callback?.pending?.question });
       if (question.includes("boom")) throw new Error("question hook boom");
     },
+    mintJobId: createJobTreeHub().mintJobId,
   });
   const { job, d, io } = await startCallbackJob(registry);
 
