@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.8.0
+
+- Fix: a subagent's extensions always observe pi's default non-interactive mode (`"print"`, the same context `pi -p` gives) instead of inheriting the launching session's run mode, so an extension that gates on `ctx.mode` — a pane integration treating every non-tui session as a root — no longer reads a child launched from a TUI pane as a second root reporting to the same pane, which left the pane stuck on "working" forever after a turn that used `subagent`.
+- Breaking: `RunAgentViaSdkOptions.mode` and `RunTaskOptions.mode` are removed. The launch path no longer threads the host's run mode anywhere; the child session's `bindExtensions({})` call passes no mode, and SDK consumers passing `mode` must drop it.
+
 ## 1.7.1
 
 - Fix: the running-jobs widget paints again. Its repaint callback was held only by a `WeakRef` in the job-tree hub, so the garbage collector took it seconds after startup and the panel stayed invisible for the rest of the session, with no error anywhere; a job tree session now owns its callbacks and the hub holds the session weakly.

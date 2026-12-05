@@ -286,7 +286,6 @@ type JobActionText = { text: string; level: "info" | "warning" };
 // plain theme, and every view here only ever needs ProgressTheme.
 type JobActionContext = {
   cwd: string;
-  mode: RunAgentViaSdkOptions["mode"];
   sessionManager: { getSessionFile(): string | undefined };
   theme: ProgressTheme;
   /** ctx.modelRegistry of the context that invoked the action. A relaunch
@@ -505,14 +504,12 @@ export default async function (
   // accumulator) a tool-launched job does. What varies per call site: the
   // params (agent/task, plus the ack-recorded per-call overrides the
   // relaunch wiring re-validated), the raw runId, the caller session file
-  // (whose child dir the new session nests under), the caller's UI mode,
-  // and continue's seed file.
+  // (whose child dir the new session nests under), and continue's seed file.
   function launchSubagentJob(input: {
     params: ValidatedSubagentParams;
     agent: AgentConfig;
     runId: string;
     cwd: string;
-    mode: RunAgentViaSdkOptions["mode"];
     callerSessionFile: string | undefined;
     seedSessionFile?: string;
     /** The settings kill switch as resolved by the registry load that produced
@@ -559,9 +556,6 @@ export default async function (
           hostModelRegistry: input.hostModelRegistry,
           runId: input.runId,
           callerSessionFile: input.callerSessionFile,
-          // Threads the caller's real run mode into this subagent's nested
-          // bindExtensions() call (see runSingleTask, src/run.ts).
-          mode: input.mode,
           homeDir,
           // /subagents continue only: seed the new session from the
           // interrupted run's own child file (src/task-runner.ts repairs
@@ -696,7 +690,6 @@ export default async function (
       agent: resolved.value,
       runId: newRunId,
       cwd: ctx.cwd,
-      mode: ctx.mode,
       callerSessionFile: sessionFile,
       seedSessionFile,
       hostModelRegistry: ctx.hostModelRegistry,
@@ -837,7 +830,6 @@ export default async function (
           agent: resolved.value,
           runId: toolCallId,
           cwd: ctx.cwd,
-          mode: ctx.mode,
           callerSessionFile,
           // Captured synchronously here: the job's run starts in a microtask,
           // after this handler has already returned (src/background-jobs.ts).
@@ -890,7 +882,7 @@ export default async function (
         action,
         id,
         message,
-        { cwd: ctx.cwd, mode: ctx.mode, sessionManager: ctx.sessionManager, theme: PLAIN_THEME, hostModelRegistry: ctx.modelRegistry, parentModel: modelRefOf(ctx.model), isProjectTrusted: typeof ctx.isProjectTrusted === "function" ? () => ctx.isProjectTrusted() : undefined },
+        { cwd: ctx.cwd, sessionManager: ctx.sessionManager, theme: PLAIN_THEME, hostModelRegistry: ctx.modelRegistry, parentModel: modelRefOf(ctx.model), isProjectTrusted: typeof ctx.isProjectTrusted === "function" ? () => ctx.isProjectTrusted() : undefined },
       );
       return { content: [{ type: "text" as const, text }], details: { action, id } };
     },
@@ -986,7 +978,7 @@ export default async function (
         command.kind,
         "id" in command ? command.id : undefined,
         "message" in command ? command.message : undefined,
-        { cwd: ctx.cwd, mode: ctx.mode, sessionManager: ctx.sessionManager, theme: ctx.ui.theme, hostModelRegistry: ctx.modelRegistry, parentModel: modelRefOf(ctx.model), isProjectTrusted: typeof ctx.isProjectTrusted === "function" ? () => ctx.isProjectTrusted() : undefined },
+        { cwd: ctx.cwd, sessionManager: ctx.sessionManager, theme: ctx.ui.theme, hostModelRegistry: ctx.modelRegistry, parentModel: modelRefOf(ctx.model), isProjectTrusted: typeof ctx.isProjectTrusted === "function" ? () => ctx.isProjectTrusted() : undefined },
       );
       ctx.ui.notify(text, level);
     },

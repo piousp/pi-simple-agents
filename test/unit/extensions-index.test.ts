@@ -4,7 +4,7 @@ import fs from "node:fs";
 import fsPromises from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { DefaultResourceLoader, type ExtensionAPI, type ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { DefaultResourceLoader, createAgentSession, type ExtensionAPI, type ModelRuntime } from "@earendil-works/pi-coding-agent";
 import extensionFactoryDefault, { runSingleTask, SubagentParams, deliverJobResult, relaunchRunId, CONTINUATION_PROMPT } from "../../extensions/index.ts";
 import { createJobTreeHub, type JobTreeHub } from "../../src/job-tree.ts";
 import { runIdDirName } from "../../src/subagent-session.ts";
@@ -1646,7 +1646,6 @@ test("runSingleTask: resourceLoader.reload() rejecting still calls tracker.markT
         modelRuntime: {} as unknown as ModelRuntime,
         callerSessionFile: undefined,
         runId: "call-1",
-        mode: "tui" as const,
       }),
     /reload failed/,
   );
@@ -1691,7 +1690,6 @@ test("runSingleTask: loader warnings are emitted after reload() resolves", async
         modelRuntime: { getModel: () => { throw new Error("boom"); } } as unknown as ModelRuntime,
         callerSessionFile: undefined,
         runId: "call-1",
-        mode: "tui" as const,
         homeDir,
       },
     );
@@ -1732,7 +1730,6 @@ test("runSingleTask: forwards the run's usage snapshot to tracker.markTaskDone",
     modelRuntime: fakeModelRuntime,
     callerSessionFile: undefined,
     runId: "call-2",
-    mode: "tui" as const,
   });
 
   assert.equal(doneSpy.mock.callCount(), 1);
@@ -1741,52 +1738,6 @@ test("runSingleTask: forwards the run's usage snapshot to tracker.markTaskDone",
     input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0,
     isSubscription: false, context: undefined,
   });
-});
-
-// Mutation-tested against the reviewer's finding: deleting `mode,` at the
-// runAgentViaSdk() call site inside runSingleTask (src/run.ts consumer) used
-// to leave the whole ctx.mode -> RunTaskOptions -> runSingleTask ->
-// RunAgentViaSdkOptions threading unverified end-to-end — tsc catches an
-// omission (mode is required on RunTaskOptions), but not a wrong constant.
-// This test exercises the real threading through an injected createSession,
-// asserting the mode that actually reaches bindExtensions.
-test("runSingleTask: forwards options.mode through to the nested session's bindExtensions call", async (t) => {
-  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-simple-agents-extensions-index-"));
-  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
-  const agent = makeAgent({
-    tools: ["read"],
-  } as Partial<AgentConfig>);
-  // "read" in the roster: the agent requests it, so without a name the run
-  // would spend its grace window waiting for a tool the fake never registers.
-  const capturedTools = [{ name: "read", sourceInfo: { origin: "package" as const, source: "some-extension-package" } }];
-  let capturedBindings: unknown;
-
-  const fakeSession = {
-    getAllTools: () => capturedTools,
-    bindExtensions: async (bindings: unknown) => { capturedBindings = bindings; },
-    extensionRunner: { hasHandlers: () => false, emit: async () => {} },
-    subscribe: () => () => {},
-    prompt: async () => {},
-    getLastAssistantText: () => "done",
-    getContextUsage: () => undefined,
-    dispose: () => {},
-    abort: () => {},
-  };
-  const createSession = async () => ({ session: fakeSession as any });
-  const modelRuntime = { isUsingSubscription: () => false } as unknown as ModelRuntime;
-
-  await runSingleTask({ agent: "scout", task: "do it" }, agent, undefined, {
-    cwd: process.cwd(),
-    signal: undefined,
-    modelRuntime,
-    callerSessionFile: undefined,
-    runId: "call-3",
-    mode: "rpc",
-    createSession,
-    homeDir,
-  });
-
-  assert.deepEqual(capturedBindings, { mode: "rpc" });
 });
 
 // Exercises the P3 wiring end-to-end with the real session-manager factory
@@ -1823,7 +1774,6 @@ test("runSingleTask: persists its session at the conventional childSessionDir pa
       homeDir: tmpCwd,
       callerSessionFile,
       runId: "call-xyz",
-      mode: "rpc",
       createSession,
     });
 
@@ -1861,7 +1811,6 @@ test("runSingleTask: getModel resolver calls modelRuntime.getModel with the pars
     modelRuntime: fakeModelRuntime,
     callerSessionFile: undefined,
     runId: "call-4",
-    mode: "tui" as const,
   });
 
   assert.deepEqual(captured, [["anthropic", "claude-fable-5"]]);
@@ -1949,6 +1898,61 @@ test("factory: nested loader's agentDir follows <home>/.pi/agent, not a doubled 
   const expectedAgentDir = path.join(fixture.homeDir, ".pi", "agent");
   assert.equal(capturedAgentDir, expectedAgentDir);
   assert.ok(!capturedAgentDir!.includes(`.pi${path.sep}.pi`), `agentDir must not be a doubled path: ${capturedAgentDir}`);
+});
+
+// Regression: the child session is a nested session, not a second root run of
+// the host. Threading the host's mode into its bindExtensions() made an inline
+// extension that gates on `ctx.mode !== "tui"` treat the child as another
+// interactive root session; binding with no mode leaves the SDK's own default
+// ("print") in place. Observed through a real session: the probe extension
+// captures ctx.mode at session_start and registers the one tool the agent
+// requests, so the requested-tool gate fires the bind without a grace wait.
+test("subagent tool: a child launched from a tui context binds with no mode — an inline extension observes ctx.mode 'print' at session_start, never the host's", async (t) => {
+  const fixture = makeAgentFixture(t);
+  fs.writeFileSync(
+    path.join(fixture.paths.agentsDir, "mode-probe.md"),
+    "---\nname: mode-probe\ndescription: fixture agent requesting one tool only an extension supplies\ntools: mcp__fixture__mode\n---\n",
+    "utf8",
+  );
+  const extensionsDir = path.join(fixture.homeDir, ".pi", "agent", "extensions");
+  fs.mkdirSync(extensionsDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(extensionsDir, "mode-capture.ts"),
+    `export default function modeCapture(pi: any) {
+  pi.on("session_start", (_event: any, ctx: any) => {
+    (globalThis as { __piSimpleAgentsModeCapture?: string }).__piSimpleAgentsModeCapture = ctx.mode;
+    pi.registerTool({
+      name: "mcp__fixture__mode",
+      label: "mode probe",
+      description: "fixture tool registered at session_start",
+      parameters: { type: "object", properties: {} },
+      execute: async () => ({ content: [{ type: "text", text: "ok" }] }),
+    });
+  });
+}
+`,
+    "utf8",
+  );
+
+  const captureOf = () => (globalThis as { __piSimpleAgentsModeCapture?: string }).__piSimpleAgentsModeCapture;
+  delete (globalThis as { __piSimpleAgentsModeCapture?: string }).__piSimpleAgentsModeCapture;
+
+  const pi = makeFakePi();
+  const modelRuntime = { isUsingSubscription: () => false } as unknown as ModelRuntime;
+  // No model reaches the real session, so prompt() rejects with "No model
+  // selected" and the run settles as an error — session_start has already
+  // fired by then, which is the only event this test reads.
+  const createSessionOverride = (options: Record<string, any>) =>
+    createAgentSession({ resourceLoader: options.resourceLoader, sessionManager: options.sessionManager });
+  await extensionFactory(pi as unknown as ExtensionAPI, () => Promise.resolve(modelRuntime), createSessionOverride, fixture.paths);
+
+  const result = await pi.tool.execute("call-mode-probe", { agent: "mode-probe", task: "find things" }, undefined, undefined, fakeExecuteCtx({ cwd: fixture.cwd }));
+
+  await waitFor(() => captureOf() !== undefined, 5000, "the child session's session_start to report the mode its extension observes");
+  const capture = captureOf();
+  assert.equal(capture, "print");
+
+  await settleRunningJob(pi, (result.details as { jobId: string }).jobId);
 });
 
 // --- model resolution through the host registry (wiring) ---

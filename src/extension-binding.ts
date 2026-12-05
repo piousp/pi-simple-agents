@@ -81,8 +81,7 @@ function toolPattern(entry: string): RegExp {
 
 /** Matches a tool name against entries (exact names or `*` patterns).
  * Inline mirror of the SDK's core/mcp-servers.ts createToolNameMatcher (not exported from the
- * package root — same inlining precedent as ExtensionMode): `*` matches any characters,
- * everything else is literal. */
+ * package root): `*` matches any characters, everything else is literal. */
 export function matchesToolEntries(entries: readonly string[], name: string): boolean {
   const literals = new Set<string>();
   const patterns: RegExp[] = [];
@@ -114,14 +113,6 @@ export function missingRequestedTools(
     return !names.some((toolName) => pattern.test(toolName));
   });
 }
-
-/**
- * Local mirror of the SDK's ExtensionMode. Not re-exported from the
- * package root (verified absent from dist/index.d.ts), and none of the
- * package's `exports` entry points expose it, so a deep import isn't
- * possible either — inlining is the only option.
- */
-export type ExtensionMode = "tui" | "rpc" | "json" | "print";
 
 /** What resolveChildTools decides for one child session: whether this package
     injects the callback tool and the job tool, the extra names to merge into

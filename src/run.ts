@@ -4,7 +4,7 @@ import type { SubagentProgressEvent } from "./progress.ts";
 import { toSubagentToolEvent, toStreamPhaseEvent } from "./progress.ts";
 import { toErrorMessage, WARN_PREFIX } from "./warn.ts";
 import { applyUsageEvent, emptyUsage, toRunUsage, type UsageAccumulator, type RunUsage } from "./usage.ts";
-import { missingRequestedTools, needsExtensionBinding, type ExtensionMode } from "./extension-binding.ts";
+import { missingRequestedTools, needsExtensionBinding } from "./extension-binding.ts";
 import { isValidMaxTurns, isValidModelRef } from "./overrides.ts";
 
 interface AgentRunResultBase {
@@ -198,8 +198,6 @@ export interface RunAgentViaSdkOptions {
    * shutdown and dispose, so a message injected in that window lands on the
    * registry's not-live guard instead of a disposing session. */
   onSessionGone?: () => void;
-  /** Host run mode, used to gate MCP/extension initialization to modes that exit cleanly (see bindExtensionsIfNeeded). */
-  mode?: ExtensionMode;
   /** Overrides EXTENSION_BIND_TIMEOUT_MS. Test seam; production callers should leave this unset. */
   extensionBindTimeoutMs?: number;
   /** Overrides REQUESTED_TOOL_GRACE_MS. Test seam; production callers should leave this unset. */
@@ -265,23 +263,22 @@ function resolveModel(
 // connecting servers and registering mcp__* tools) actually initialize.
 // Skipped when needsExtensionBinding finds no such dependency (see
 // extension-binding.ts), to avoid paying MCP connection cost in subagents
-// that only use base built-in tools. No mode gate:
-// the host itself (pi's print/json/tui/rpc modes) already binds+shuts down
-// symmetrically on its own exit path (see shutdownExtensionsIfBound below),
-// so the same pattern here is safe in every mode.
+// that only use base built-in tools. No mode is passed: the child session's
+// extensions observe the SDK's own default mode ("print"), never the host's,
+// and the host itself already binds+shuts down symmetrically on its own exit
+// path (see shutdownExtensionsIfBound below).
 // Returns true iff bindExtensions was actually issued (session_start was
 // emitted) — the caller owns the symmetric shutdownExtensionsIfBound() call
 // once the run settles, regardless of whether the bind itself succeeded.
 async function bindExtensionsIfNeeded(
   agentSession: CreateAgentSessionResult["session"],
-  mode: RunAgentViaSdkOptions["mode"],
   bindTimeoutMs: number,
   signal: AbortSignal | undefined,
   requestedToolNames: readonly string[] | undefined,
 ): Promise<boolean> {
   if (!needsExtensionBinding(agentSession.getAllTools(), requestedToolNames)) return false;
   const { outcome, error } = await awaitAtMost(
-    agentSession.bindExtensions({ mode }),
+    agentSession.bindExtensions({}),
     bindTimeoutMs,
     signal,
   );
@@ -506,7 +503,6 @@ export function runAgentViaSdk(
 
         boundExtensions = await bindExtensionsIfNeeded(
           agentSession,
-          options.mode,
           options.extensionBindTimeoutMs ?? EXTENSION_BIND_TIMEOUT_MS,
           options.signal,
           agent.tools,
