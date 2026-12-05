@@ -1866,7 +1866,7 @@ test("runAgentViaSdk: a tool_execution_start after a skipped context read refres
   assert.equal(calls, 3);
 });
 
-test("runAgentViaSdk: getAllTools with an origin:package tool triggers bindExtensions with the host's mode (tui)", async () => {
+test("runAgentViaSdk: getAllTools with an origin:package tool triggers bindExtensions", async () => {
   const fakeSession = new FakeAgentSession("done", {
     tools: [{ sourceInfo: { origin: "package", source: "some-extension-package" } }],
   });
@@ -1875,30 +1875,15 @@ test("runAgentViaSdk: getAllTools with an origin:package tool triggers bindExten
   await runAgentViaSdk(
     makeAgent(),
     "find things",
-    { createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any, mode: "tui" },
+    { createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any },
   );
 
   assert.equal(fakeSession.bindCallCount, 1);
-  assert.deepEqual(fakeSession.lastBindings, { mode: "tui" });
-});
-
-test("runAgentViaSdk: bindExtensions receives mode 'rpc' when the host runs in rpc mode", async () => {
-  const fakeSession = new FakeAgentSession("done", {
-    tools: [{ sourceInfo: { origin: "package", source: "some-extension-package" } }],
-  });
-  const createSession = async () => ({ session: fakeSession as any });
-
-  await runAgentViaSdk(
-    makeAgent(),
-    "find things",
-    { createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any, mode: "rpc" },
-  );
-
-  assert.deepEqual(fakeSession.lastBindings, { mode: "rpc" });
+  assert.deepEqual(fakeSession.lastBindings, {});
 });
 
 
-test("runAgentViaSdk: getAllTools with only built-in tools does not call bindExtensions (isolates the tool gate: mode is 'tui', a mode that always binds when the tool gate passes)", async () => {
+test("runAgentViaSdk: getAllTools with only built-in tools does not call bindExtensions (isolates the tool gate)", async () => {
   const fakeSession = new FakeAgentSession("done", {
     tools: [{ sourceInfo: { origin: "top-level", source: "builtin" } }],
   });
@@ -1907,7 +1892,7 @@ test("runAgentViaSdk: getAllTools with only built-in tools does not call bindExt
   const result = await runAgentViaSdk(
     makeAgent(),
     "find things",
-    { createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any, mode: "tui" },
+    { createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any },
   );
 
   assert.equal(fakeSession.bindCallCount, 0);
@@ -1925,7 +1910,7 @@ test("runAgentViaSdk: bindExtensions is awaited before prompt is called (deferre
   const promise = runAgentViaSdk(
     makeAgent(),
     "find things",
-    { createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any, mode: "tui" },
+    { createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any },
   );
 
   // Give the IIFE a chance to reach and call bindExtensions, then assert the
@@ -1953,7 +1938,7 @@ test("runAgentViaSdk: bindExtensions throwing warns and does not fail the run", 
   const result = await runAgentViaSdk(
     makeAgent(),
     "find things",
-    { createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any, mode: "tui" },
+    { createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any },
   );
 
   assert.equal(result.status, "success");
@@ -1974,7 +1959,7 @@ test("runAgentViaSdk: signal aborted during bindExtensions settles as abort erro
   const result = await runAgentViaSdk(
     makeAgent(),
     "find things",
-    { createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any, signal: controller.signal, mode: "tui" },
+    { createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any, signal: controller.signal },
   );
 
   assert.equal(result.status, "error");
@@ -1983,68 +1968,7 @@ test("runAgentViaSdk: signal aborted during bindExtensions settles as abort erro
   assert.deepEqual(fakeSession.callOrder, ["bind", "shutdown", "dispose"]);
 });
 
-test("runAgentViaSdk: mode 'print' with a package tool calls bindExtensions (the mode gate was removed — the host itself is what emits session_shutdown+process.exit() in this mode, not us)", async () => {
-  const fakeSession = new FakeAgentSession("done", {
-    tools: [{ sourceInfo: { origin: "package", source: "some-extension-package" } }],
-  });
-  const createSession = async () => ({ session: fakeSession as any });
-
-  const result = await runAgentViaSdk(
-    makeAgent(),
-    "find things",
-    { createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any, mode: "print" },
-  );
-
-  assert.equal(fakeSession.bindCallCount, 1);
-  assert.equal(result.status, "success");
-});
-
-test("runAgentViaSdk: mode 'json' with a package tool calls bindExtensions", async () => {
-  const fakeSession = new FakeAgentSession("done", {
-    tools: [{ sourceInfo: { origin: "package", source: "some-extension-package" } }],
-  });
-  const createSession = async () => ({ session: fakeSession as any });
-
-  await runAgentViaSdk(
-    makeAgent(),
-    "find things",
-    { createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any, mode: "json" },
-  );
-
-  assert.equal(fakeSession.bindCallCount, 1);
-});
-
-test("runAgentViaSdk: mode 'rpc' with a package tool calls bindExtensions", async () => {
-  const fakeSession = new FakeAgentSession("done", {
-    tools: [{ sourceInfo: { origin: "package", source: "some-extension-package" } }],
-  });
-  const createSession = async () => ({ session: fakeSession as any });
-
-  await runAgentViaSdk(
-    makeAgent(),
-    "find things",
-    { createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any, mode: "rpc" },
-  );
-
-  assert.equal(fakeSession.bindCallCount, 1);
-});
-
-test("runAgentViaSdk: mode 'tui' with a package tool calls bindExtensions", async () => {
-  const fakeSession = new FakeAgentSession("done", {
-    tools: [{ sourceInfo: { origin: "package", source: "some-extension-package" } }],
-  });
-  const createSession = async () => ({ session: fakeSession as any });
-
-  await runAgentViaSdk(
-    makeAgent(),
-    "find things",
-    { createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any, mode: "tui" },
-  );
-
-  assert.equal(fakeSession.bindCallCount, 1);
-});
-
-test("runAgentViaSdk: mode omitted still calls bindExtensions, with mode: undefined in the bindings (the SDK's own default applies downstream)", async () => {
+test("runAgentViaSdk: bindExtensions receives an empty bindings object (no mode — the SDK's own default, print, applies downstream)", async () => {
   const fakeSession = new FakeAgentSession("done", {
     tools: [{ sourceInfo: { origin: "package", source: "some-extension-package" } }],
   });
@@ -2057,7 +1981,7 @@ test("runAgentViaSdk: mode omitted still calls bindExtensions, with mode: undefi
   );
 
   assert.equal(fakeSession.bindCallCount, 1);
-  assert.deepEqual(fakeSession.lastBindings, { mode: undefined });
+  assert.deepEqual(fakeSession.lastBindings, {});
 });
 
 test("runAgentViaSdk: when bound, emits session_shutdown before dispose, mirroring the SDK's own AgentSessionRuntime.dispose() sequence", async () => {
@@ -2069,7 +1993,7 @@ test("runAgentViaSdk: when bound, emits session_shutdown before dispose, mirrori
   await runAgentViaSdk(
     makeAgent(),
     "find things",
-    { createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any, mode: "tui" },
+    { createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any },
   );
 
   await waitFor(() => fakeSession.callOrder.includes("dispose"), 200, "dispose");
@@ -2086,7 +2010,7 @@ test("runAgentViaSdk: when never bound (built-in tools only), never emits sessio
   await runAgentViaSdk(
     makeAgent(),
     "find things",
-    { createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any, mode: "tui" },
+    { createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any },
   );
 
   await waitFor(() => fakeSession.callOrder.includes("dispose"), 200, "dispose");
@@ -2103,7 +2027,7 @@ test("runAgentViaSdk: when bound but extensionRunner.hasHandlers('session_shutdo
   await runAgentViaSdk(
     makeAgent(),
     "find things",
-    { createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any, mode: "tui" },
+    { createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any },
   );
 
   await waitFor(() => fakeSession.callOrder.includes("dispose"), 200, "dispose");
@@ -2121,7 +2045,7 @@ test("runAgentViaSdk: session_shutdown emit rejecting warns and still disposes t
   const result = await runAgentViaSdk(
     makeAgent(),
     "find things",
-    { createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any, mode: "tui" },
+    { createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any },
   );
 
   assert.equal(result.status, "success");
@@ -2200,7 +2124,7 @@ test("runAgentViaSdk: a hung bindExtensions is bounded by extensionBindTimeoutMs
   const result = await runAgentViaSdk(
     makeAgent(),
     "find things",
-    { createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any, mode: "tui", extensionBindTimeoutMs: 20 },
+    { createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any, extensionBindTimeoutMs: 20 },
   );
 
   assert.equal(result.status, "success");
@@ -2219,7 +2143,7 @@ test("runAgentViaSdk: signal aborted while bindExtensions is pending (not yet re
   const promise = runAgentViaSdk(
     makeAgent(),
     "find things",
-    { createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any, mode: "tui", signal: controller.signal, extensionBindTimeoutMs: 5000 },
+    { createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any, signal: controller.signal, extensionBindTimeoutMs: 5000 },
   );
   await new Promise((resolve) => setImmediate(resolve));
   controller.abort();
@@ -2242,7 +2166,7 @@ test("runAgentViaSdk: an agent whose only package-origin tool is its own subagen
   const result = await runAgentViaSdk(
     makeAgent(),
     "find things",
-    { createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any, mode: "tui" },
+    { createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any },
   );
 
   assert.equal(fakeSession.bindCallCount, 0);
@@ -2261,7 +2185,7 @@ test("runAgentViaSdk: an agent with the subagent tool AND a real MCP tool still 
   await runAgentViaSdk(
     makeAgent(),
     "find things",
-    { createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any, mode: "tui" },
+    { createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any },
   );
 
   assert.equal(fakeSession.bindCallCount, 1);
@@ -2276,7 +2200,7 @@ test("runAgentViaSdk: an agent.tools entry not registered before bind (e.g. a bu
   await runAgentViaSdk(
     makeAgent({ tools: ["read", "mcp__mde-build__mvn"] }),
     "build it",
-    { createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any, mode: "tui", toolGraceMs: 25 },
+    { createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any, toolGraceMs: 25 },
   );
 
   assert.equal(fakeSession.bindCallCount, 1);
@@ -2291,7 +2215,7 @@ test("runAgentViaSdk: a tool from a built-in extension (path builtin:tool-search
   await runAgentViaSdk(
     makeAgent(),
     "find things",
-    { createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any, mode: "tui" },
+    { createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any },
   );
 
   assert.equal(fakeSession.bindCallCount, 1);
@@ -2477,7 +2401,7 @@ test("runAgentViaSdk: with an extension bind, onSessionGone fires before the ses
     makeAgent(),
     "find things",
     {
-      createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any, mode: "tui",
+      createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any,
       // The tap records into the fake's own callOrder stream so the teardown
       // ordering is assertable in one place.
       onSessionGone: () => fakeSession.callOrder.push("gone"),

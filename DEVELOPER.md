@@ -480,7 +480,6 @@ export interface RunAgentViaSdkOptions {
   onProgressEvent?: (event: SubagentProgressEvent) => void;
   getModel?: (provider: string, modelId: string) => CreateAgentSessionOptions["model"];
   findModel?: (provider: string, modelId: string) => CreateAgentSessionOptions["model"];
-  mode?: "tui" | "rpc" | "json" | "print";
 }
 ```
 
@@ -503,7 +502,6 @@ export interface RunAgentViaSdkOptions {
   with no fallback to the session default model.
 - `signal` — `AbortSignal` for cancellation. Aborting before the session starts resolves immediately with an error.
 - `onProgressEvent` — receives `SubagentProgressEvent`s from the run's single subscription (`src/progress.ts` for the type): tool lifecycle via `toSubagentToolEvent` (`tool_start` carries a `summary: string` pre-formatted by `formatToolCall` in `src/format-tool-call.ts`), the model's streaming phase via `toStreamPhaseEvent` (one event per `thinking_*`/`text_*` delta, deduplicated downstream), and a live `{ type: "usage" }` snapshot whenever the usage accumulator changed (at most one per `message_end`). Every event passes the tracker's single `onEvent`, which owns the post-`done` guard. The events never capture results: `toolName` and the formatted `args` summary are all that flow through, so a long-running subagent's tool output (e.g. a full `read`'s file contents) never accumulates in `TaskProgress.history` (`src/progress.ts`).
-- `mode` — the top-level host's run mode (pi's `ExtensionContext.mode`, not re-exported at the SDK's package root so it's inlined here as a literal union, `ExtensionMode` in `src/extension-binding.ts`). Passed through to the subagent's nested `bindExtensions({ mode })` call (see `bindExtensionsIfNeeded`/`shutdownExtensionsIfBound` below) so a nested subagent that itself invokes another subagent (depth 2+) sees the real host mode, not the SDK's own default. Optional; when omitted, `bindExtensions({ mode: undefined })` is still called (binding no longer depends on `mode` at all — see the mode-gate removal note below), and the SDK's own default applies downstream. The extension itself always passes the real `ctx.mode` through `RunTaskOptions`/`runSingleTask`.
 - `extensionBindTimeoutMs` — overrides `EXTENSION_BIND_TIMEOUT_MS` (60s). Test seam; production callers should leave it unset.
 - `toolGraceMs` — overrides `REQUESTED_TOOL_GRACE_MS` (10s), the post-bind wait for background MCP registration. Test seam; production callers should leave it unset.
 
@@ -592,10 +590,10 @@ configured MCP servers and registers their `mcp__*` tools there) never runs its 
 appear, and other extensions' tools may fail on every call
 inside a subagent — even though the tool exists in the registry.
 
-`runAgentViaSdk` calls a private helper, `bindExtensionsIfNeeded(agentSession, mode, bindTimeoutMs,
+`runAgentViaSdk` calls a private helper, `bindExtensionsIfNeeded(agentSession, bindTimeoutMs,
 signal, agent.tools)`, immediately after `session = agentSession` and before the pre-prompt abort check (so an
 abort during the bind is observed by the existing check, rather than opening a second abort
-window). It has a single gate before calling `agentSession.bindExtensions({ mode })`:
+window). It has a single gate before calling `agentSession.bindExtensions({})`:
 
 - **Tool gate** — `needsExtensionBinding(agentSession.getAllTools(), agent.tools)` is `true` if,
   ignoring this package's own `subagent` tool (`SUBAGENT_TOOL_NAME`, `src/extension-binding.ts`),
@@ -627,7 +625,7 @@ window). It has a single gate before calling `agentSession.bindExtensions({ mode
   `builtin: true, replaceable: true` like the CLI's, so `-builtin:<name>` settings, `noExtensions`
   (`inheritExtensions: false`) and an extension registering the same tool/command behave as in the host.
 
-**There is no mode gate.** An earlier version of this mechanism only bound in `"tui"`/`"rpc"`
+**The bind is mode-free and the child is never the host.** bindExtensionsIfNeeded passes no mode, so the child session's extensions always observe the SDK's own default mode ("print", the context pi -p gives), never the launching host's — a child launched from a TUI pane is not a second tui session. An earlier version of this mechanism only bound in `"tui"`/`"rpc"`
 mode, reasoning that binding spawns a real MCP server child process the SDK has no public API to
 shut down, and that a live child left behind would hang `"print"`/`"json"` (`pi -p`, `--mode
 json`) forever — those modes rely on Node's event loop draining naturally to exit, which a live
@@ -1980,7 +1978,7 @@ launched it, and a child run with no extension binding emits no `session_shutdow
 waiting for that event would keep the branch in the list after the job was done.
 
 Launching a run of one task lives in ONE closure, `launchSubagentJob(input: { params; agent;
-runId; cwd; mode; callerSessionFile; seedSessionFile?; parentModel? }): JobSnapshot` — the subagent
+runId; cwd; callerSessionFile; seedSessionFile?; parentModel? }): JobSnapshot` — the subagent
 tool's
 `execute()` and the `/subagents retry|continue` commands are the two call sites. A relaunch
 there carries exactly the same job plumbing a tool-launched one does (the tracker/transcript/live-

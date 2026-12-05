@@ -41,7 +41,6 @@ export interface RunTaskOptions {
   callerSessionFile: string | undefined;
   /** The subagent tool call's own toolCallId — the basis for this run's childSessionDir. */
   runId: string;
-  mode: RunAgentViaSdkOptions["mode"];
   /** Raw session-event tap passed verbatim to runAgentViaSdk; the job
       registry feeds these into the run's transcript (see src/transcript.ts).
       Independent of `tracker`: present even when no progress tracking. */
@@ -117,7 +116,7 @@ export async function runSingleTask(
   tracker: ProgressTracker | undefined,
   options: RunTaskOptions,
 ): Promise<AgentRunResult> {
-  const { cwd, signal, modelRuntime, hostModelRegistry, callerSessionFile, runId, mode, seedSessionFile, callbackChannel, disallowChildCallback, createSession = createAgentSession, homeDir = os.homedir(), onSessionEvent, onSessionReady, onSessionGone } = options;
+  const { cwd, signal, modelRuntime, hostModelRegistry, callerSessionFile, runId, seedSessionFile, callbackChannel, disallowChildCallback, createSession = createAgentSession, homeDir = os.homedir(), onSessionEvent, onSessionReady, onSessionGone } = options;
   const effectiveAgent = applyInvocationOverride(agent, invocationOverrideOf(t));
   // Resolved on the EFFECTIVE agent: a per-call `tools:` override changes what
   // this child may reach, so the extras follow the override, not the file.
@@ -181,7 +180,6 @@ export async function runSingleTask(
         customTools,
         extraToolNames: extras.extraToolNames,
         excludedToolNames: extras.excludeToolNames,
-        mode,
       },
     );
     usage = result.usage;
