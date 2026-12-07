@@ -11,8 +11,9 @@ export interface MessageUsage {
   cost: { total: number };
 }
 
-// Fold state over a run's message events. `provider` is the last assistant
-// message's provider seen; undefined if the run never got an assistant reply.
+// Fold state over a run's message events. `provider` and `model` are the
+// attestation of the last assistant message seen; both undefined if the run
+// never got an assistant reply.
 export interface UsageAccumulator {
   readonly input: number;
   readonly output: number;
@@ -20,6 +21,7 @@ export interface UsageAccumulator {
   readonly cacheWrite: number;
   readonly cost: number;
   readonly provider: string | undefined;
+  readonly model: string | undefined;
 }
 
 // Immutable snapshot of one run's consumption. `context` is grouped so that
@@ -33,6 +35,8 @@ export interface RunUsage {
   readonly cost: number;
   readonly isSubscription: boolean;
   readonly context: { readonly percent: number | null; readonly window: number } | undefined;
+  readonly provider?: string;
+  readonly model?: string;
 }
 
 // Structural shape of the SDK's `Usage` type (@earendil-works/pi-ai), used
@@ -85,14 +89,20 @@ export function toAggregatedUsage(usage: RunUsage | undefined): AggregatedUsage 
 }
 
 export function emptyUsage(): UsageAccumulator {
-  return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, provider: undefined };
+  return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, provider: undefined, model: undefined };
 }
 
-function addUsage(acc: UsageAccumulator, usage: MessageUsage, provider: string | undefined): UsageAccumulator {
+interface Attestation {
+  readonly provider: string | undefined;
+  readonly model: string | undefined;
+}
+
+function addUsage(acc: UsageAccumulator, usage: MessageUsage, attestation: Attestation | undefined): UsageAccumulator {
   return {
     ...addTokenCounts(acc, usage),
     cost: acc.cost + usage.cost.total,
-    provider: provider ?? acc.provider,
+    provider: attestation?.provider ?? acc.provider,
+    model: attestation?.model ?? acc.model,
   };
 }
 
@@ -100,10 +110,20 @@ function addUsage(acc: UsageAccumulator, usage: MessageUsage, provider: string |
 // `turn_end` re-emit the same message (start with a partial/duplicate, end
 // with the same final one) and would double-count if included.
 export function applyUsageEvent(acc: UsageAccumulator, event: AgentSessionEvent): UsageAccumulator {
+  if (event.type === "entry_appended") {
+    const entry = event.entry;
+    if (entry.type !== "usage") return acc;
+    return {
+      ...addTokenCounts(acc, entry.usage),
+      cost: acc.cost + entry.usage.cost.total,
+      provider: acc.provider,
+      model: acc.model,
+    };
+  }
   if (event.type !== "message_end") return acc;
   const message = event.message;
   if (message.role === "assistant") {
-    return addUsage(acc, message.usage, message.provider);
+    return addUsage(acc, message.usage, { provider: message.provider, model: message.model });
   }
   if (message.role === "toolResult" && message.usage) {
     return addUsage(acc, message.usage, undefined);
@@ -124,6 +144,8 @@ export function toRunUsage(
     cost: acc.cost,
     isSubscription: acc.provider !== undefined ? isUsingSubscription(acc.provider) : false,
     context: context ? { percent: context.percent, window: context.contextWindow } : undefined,
+    ...(acc.provider !== undefined ? { provider: acc.provider } : {}),
+    ...(acc.model !== undefined ? { model: acc.model } : {}),
   };
 }
 

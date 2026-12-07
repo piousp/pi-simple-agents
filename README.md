@@ -12,7 +12,7 @@ Subagents for [pi](https://www.npmjs.com/package/@earendil-works/pi-coding-agent
 pi install npm:pi-simple-agents
 ```
 
-Needs pi 1.0.4 or later. Per-tool durations in the peek window and precise abort labeling (an externally aborted run settling as failed instead of completed) need pi 1.1.0 or later; on older hosts both degrade gracefully to the previous behavior.
+Needs pi 1.8.0 or later (this package records subagent usage with `pi.appendUsage`, added in 1.8.0). Per-tool durations in the peek window and precise abort labeling (an externally aborted run settling as failed instead of completed) need pi 1.1.0 or later; on older hosts both degrade gracefully to the previous behavior.
 
 ## Define an agent
 
@@ -68,6 +68,8 @@ The call answers at once with a job id, and the result arrives later as its own 
 
 A subagent can also stop and ask. When a decision needs context only you have, it calls `subagent_callback`, the question arrives as a message of its own, and answering it with `subagent_job` (`steer` or `followUp`) sends that text back into the same run, which then carries on from where it stopped. The wait always ends — the child's own timeout included — so an unanswered question never hangs a job. [docs/REFERENCE.md](docs/REFERENCE.md#answering-a-question-from-a-subagent) has the mechanism, and how to switch the capability off.
 
+An agent that defines `maxTurns` and/or `timeoutMs` also gets a budget it can check: its child session receives `subagent_budget`, a no-parameter tool that reports the turns and the prompt time left, measured against the deadline the run actually enforces. The same run carries one line in its system prompt naming those limits, so the model knows the budget exists without depending on the agent's own prompt. [docs/REFERENCE.md](docs/REFERENCE.md#checking-the-runs-budget) has the details.
+
 A call can override `model`, `tools`, `skills`, `thinking`, `maxTurns` and `timeoutMs` for that run only:
 
 ```
@@ -88,7 +90,7 @@ Bare `/subagents` (or `/subagents help`) prints the man page: one line per subco
 - `/subagents retry [id]` re-dispatches a settled run as a NEW job: the same agent, the same task, a run id of its own. It relaunches with the original call's per-call overrides when the launch recorded them, and with the agent's own defaults otherwise; the output says which.
 - `/subagents continue [id]` brings back a run that died mid-run from its persisted child session: the new job branches from the interrupted one and the agent is first told to re-verify half-done work. When a run failed by hitting `maxTurns` or `timeoutMs`, `continue` is usually the better choice: the forked history keeps the partial work, while a retry re-does it from zero.
 - `/subagents clear` drops finished jobs from the list.
-- `/subagents session` reports the session's combined subagent spend in three blocks: **Main Session** (the parent session's own tokens and cost), **Subagents** (token totals with a cache hit rate, cost per model, and one line per agent, like `scout: 3 runs, 1.2M tokens, $0.980`), and **Total (Main + Subagents)**. Main comes from the live session entries; Subagents comes from the child runs persisted on disk. It needs a persisted session; otherwise it warns and exits. pi's native `/session` command and footer count only the main session, so this command is the only place the combined total is visible.
+- `/subagents session` reports the session's combined subagent spend in three blocks: **Main Session** (the parent session's own tokens and cost), **Subagents** (token totals with a cache hit rate, cost per model, and one line per agent, like `scout: 3 runs, 1.2M tokens, $0.980`), and **Total (Main + Subagents)**. Main comes from the live session entries; Subagents comes from the child runs persisted on disk. It needs a persisted session; otherwise it warns and exits. pi's own footer, its session statistics and `/session` already count each settled job's spend, because the package records it with `pi.appendUsage` (pi 1.8.0 or later); this command adds the per-model and per-agent breakdown the footer doesn't show.
 
 Without an id, most subcommands pick the single active job on their own; several actives ask for one, and `status` falls back to the newest finished one. A settled job can no longer be cancelled, steered, or followed up, but it can be retried or continued.
 

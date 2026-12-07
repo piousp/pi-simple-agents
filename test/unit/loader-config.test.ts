@@ -361,3 +361,48 @@ test("buildLoaderOptions: skillsOverride callback appends the unknown-skills war
   // runSingleTask emits it later, after reload() resolves.
   assert.equal(warnSpy.mock.calls.length, 0);
 });
+
+// --- S6: the run's budget line ---
+
+test("buildLoaderOptions: a budget appends a system-prompt line naming the turn limit and the budget tool", () => {
+  const result = buildLoaderOptions(baseAgent(), "/some/cwd", "/some/home", { maxTurns: 10 });
+
+  const override = result.options.appendSystemPromptOverride;
+  assert.ok(override, "a budget must reach the child's system prompt");
+  const appended = override(["base"]);
+
+  assert.deepEqual(appended.slice(0, 1), ["base"]);
+  assert.equal(appended.length, 2);
+  assert.match(appended[1]!, /at most 10 model turns/);
+  assert.match(appended[1]!, /subagent_budget/);
+});
+
+test("buildLoaderOptions: without a budget and without a system prompt to append, the append override stays undefined", () => {
+  const result = buildLoaderOptions(baseAgent(), "/some/cwd", "/some/home");
+
+  assert.equal(result.options.appendSystemPromptOverride, undefined);
+});
+
+test("buildLoaderOptions: a budget line reaches the prompt in replace mode too, and composes after the agent's own append text in append mode", () => {
+  const replaced = buildLoaderOptions(
+    baseAgent({ systemPromptMode: "replace", systemPrompt: "X" }),
+    "/some/cwd",
+    "/some/home",
+    { maxTurns: 4, timeoutMs: 60_000 },
+  );
+
+  // The agent's own systemPrompt still replaces the base prompt.
+  assert.equal(replaced.options.systemPromptOverride!(undefined), "X");
+  const replacedAppended = replaced.options.appendSystemPromptOverride!(["base"]);
+  assert.deepEqual(replacedAppended.slice(0, 1), ["base"]);
+  assert.match(replacedAppended[1]!, /^Budget for this run: at most 4 model turns and 60000 ms of prompt time\./);
+
+  const appended = buildLoaderOptions(
+    baseAgent({ systemPromptMode: "append", systemPrompt: "X" }),
+    "/some/cwd",
+    "/some/home",
+    { maxTurns: 4 },
+  );
+  assert.deepEqual(appended.options.appendSystemPromptOverride!(["base"]).slice(0, 2), ["base", "X"]);
+  assert.equal(appended.options.appendSystemPromptOverride!(["base"]).length, 3);
+});

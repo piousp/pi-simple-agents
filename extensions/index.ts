@@ -2,7 +2,7 @@ import os from "node:os";
 import path from "node:path";
 import { readdirSync, readFileSync } from "node:fs";
 import { Type } from "typebox";
-import type { ExtensionAPI, ExtensionUIContext, ModelRegistry } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionUIContext, ModelRegistry, UsageRecord } from "@earendil-works/pi-coding-agent";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { createAgentRegistry, type AgentRegistryPaths } from "../src/agent-registry.ts";
 import { MAX_TIMEOUT_MS, type RunAgentViaSdkOptions } from "../src/run.ts";
@@ -16,6 +16,7 @@ import { buildSubagentToolResult, buildSubagentAckResult, buildJobCompletionMess
 import { createJobRegistry, createSettleBarrier, isActive, type JobSnapshot, type SettledJob, type JobTask } from "../src/background-jobs.ts";
 import { createJobWidget } from "../src/job-widget.ts";
 import { buildJobListText, buildJobStatusText, buildSubagentSessionText, buildSubagentStatusText, buildHelpText, parseSubagentsCommand, describeCancelResult, describeInjectResult, describeClearResult, jobNotFoundText, NO_JOBS_TEXT, resolveAutoTarget, resolveActiveTarget, ambiguousJobsText, buildRelaunchCandidatesText, buildRelaunchResultText, resolveRelaunchTarget, relaunchNotFoundText, notContinuableText, consumedOrphanText, noTaskText, agentNameNotOnDiskText, isConsumedOrphan, outOfRangeRelaunchFields, NO_RETRYABLE_RUNS_TEXT, NO_CONTINUABLE_RUNS_TEXT, type SubagentStatusAccumulator, type RelaunchKind } from "../src/job-view.ts";
+import { toAggregatedUsage, type RunUsage } from "../src/usage.ts";
 import { addUsageToTotals, buildSubagentSessionReport, buildRelaunchCandidates, type ReconcileFs, type SessionEntry, type SubagentRelaunchCandidate } from "../src/session-reconcile.ts";
 import { childSessionDir, expectedChildSessionFile, runIdDirName } from "../src/subagent-session.ts";
 import { processJobTree, type JobTreeHub } from "../src/job-tree.ts";
@@ -201,6 +202,19 @@ function validateJobParams(raw: unknown): ValidationResult<{ action: JobAction; 
 export function deliverJobResult(pi: Pick<ExtensionAPI, "sendMessage">, job: SettledJob): void {
   const { message, options } = buildJobCompletionMessage(job);
   pi.sendMessage(message, options);
+}
+
+// The record one settled job contributes to its session's usage ledger. A
+// `usage` entry requires a provider and a model string, which only a run that
+// got an assistant reply can attest, so an unattested or zero-spend settle
+// records nothing. The registry fires onSettled once per settle: one record
+// per job.
+function settledUsageRecord(usage: RunUsage | undefined, agent: string): UsageRecord | undefined {
+  const aggregated = toAggregatedUsage(usage);
+  if (aggregated === undefined || usage === undefined) return undefined;
+  if (usage.provider === undefined || usage.model === undefined) return undefined;
+  if (aggregated.totalTokens === 0 && aggregated.cost.total === 0) return undefined;
+  return { kind: "subagent", provider: usage.provider, model: usage.model, usage: aggregated, note: agent };
 }
 
 // The job registry's onQuestion hook, sibling of deliverJobResult above and
@@ -456,6 +470,8 @@ export default async function (
       statusAcc.runs += 1;
       const usage = "result" in job.state ? job.state.result.usage : undefined;
       addUsageToTotals(statusAcc, usage);
+      const usageRecord = settledUsageRecord(usage, job.task.agent);
+      if (usageRecord !== undefined) pi.appendUsage(usageRecord);
       uiRef?.ui?.setStatus(STATUS_KEY, buildSubagentStatusText(statusAcc));
       // The branch belongs to this job: its child session is done once the job
       // settles, and a child run that never bound extensions emits no

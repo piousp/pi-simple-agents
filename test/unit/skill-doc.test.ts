@@ -59,6 +59,15 @@ test("SKILL.md documents answering a subagent's question with subagent_job and h
   assert.match(content, /disallowChildCallback/);
 });
 
+test("SKILL.md documents the injected budget tool and that continue needs a settled run", () => {
+  const content = fs.readFileSync(skillPath, "utf8");
+
+  assert.match(content, /## Checking a run's budget/);
+  assert.match(content, /subagent_budget/);
+  assert.match(content, /cancelled/);
+  assert.match(content, /already finished/);
+});
+
 test("package.json declares pi.skills including ./skills", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"));
 

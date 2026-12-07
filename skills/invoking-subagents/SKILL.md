@@ -105,6 +105,11 @@ relaunching again.
   history keeps that work.
 - `retry` when the partial state is worthless.
 
+`continue` only works on an agent that already finished: a job still running cannot be continued,
+so cancel it first, and a run that completed successfully is not a target — `retry` re-dispatches
+it from zero. Once a failed, errored, cancelled or interrupted run is settled, `continue` revives
+it from its persisted child session.
+
 Both re-apply the original call's recorded overrides when the launch acknowledgment persisted
 them, and the agent's own defaults otherwise. A run settled as `cancelled` is user intent, not a
 failure: relaunch it [ONLY] when the user asks.
@@ -148,6 +153,24 @@ The capability is switchable by whoever runs it:
 
 A child that cannot open a question runs exactly as it did before the tool existed.
 
+## Checking a run's budget
+
+When the agent being launched defines `maxTurns` and/or `timeoutMs`, its session receives
+`subagent_budget`, a no-parameter tool that reports how much of the budget is left:
+
+```
+Turns: 3 of 10 used (7 remaining)
+Time: 130000 of 600000 ms elapsed (470000 ms remaining)
+```
+
+Turns count model responses plus their tool calls; time counts from when the prompt started,
+against the deadline the run really enforces (the 24-hour maximum when the agent defines no
+`timeoutMs`). Calling it does not consume a turn. The child is told the limits in its own system
+prompt, so it does not need to be reminded, and `disallowedTools: subagent_budget` withholds the
+tool per agent; an agent without configured limits never sees it. This is the child's own
+budget, not something the caller passes: to give a run a shorter one, set `maxTurns` or
+`timeoutMs` on the call.
+
 ## Per-call overrides
 
 Six fields sit alongside `agent`/`task`: `model`, `tools`, `skills`, `thinking`, `maxTurns`,
@@ -163,8 +186,9 @@ that single call, so pass one [ONLY] at the user's explicit request.
   warned and ignored for that call.
 - **`maxTurns`**: integer 1 to 100. One turn is a model response plus its tool calls. Overflow
   settles the run as an error.
-- **`timeoutMs`**: positive milliseconds, 10-minute default; values above 86,400,000 clamp to the
-  24-hour ceiling. Expiry settles the run as an error.
+- **`timeoutMs`**: positive milliseconds; when unset, the run's deadline is the 24-hour maximum
+  (`86,400,000` ms), not a shorter default. Values above that clamp to the ceiling. Expiry
+  settles the run as an error.
 
 Precedence for all six: invocation > settings `agentOverrides` > agent frontmatter > session
 default.

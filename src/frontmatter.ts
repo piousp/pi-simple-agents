@@ -22,6 +22,7 @@ export interface ParsedFrontmatter {
   defaultReads?: string[];
   defaultContext?: DefaultContext;
   thinking?: string;
+  effort?: string;
   skills?: string[];
   maxTurns?: number;
   timeoutMs?: number;
@@ -40,7 +41,7 @@ const FRONTMATTER_BLOCK = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/;
 
 const SCALAR_TYPES = new Set(["string", "number", "boolean"]);
 
-const SCALAR_FIELDS = ["name", "description", "model", "thinking"] as const;
+const SCALAR_FIELDS = ["name", "description", "model", "thinking", "effort"] as const;
 
 const ENUM_FIELDS: Array<{ key: "systemPromptMode" | "defaultContext"; allowed: readonly string[] }> = [
   { key: "systemPromptMode", allowed: SYSTEM_PROMPT_MODES },
@@ -176,6 +177,14 @@ export function normalizeFrontmatterFields(
   for (const field of SCALAR_FIELDS) {
     if (raw[field] === undefined) continue;
     normalized[field] = normalizeScalar(raw[field], field, warnings);
+  }
+
+  if (normalized.effort !== undefined && normalized.thinking !== undefined) {
+    warnings.push(
+      `Field "effort" is an alias of "thinking"; both are set — "effort" ignored, "thinking" wins.`,
+    );
+  } else if (normalized.effort !== undefined) {
+    normalized.thinking = normalized.effort;
   }
 
   if (typeof normalized.model === "string") {

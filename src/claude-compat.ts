@@ -32,7 +32,6 @@ export const CLAUDE_INERT_FIELDS: ReadonlySet<string> = new Set([
   "background",
   "isolation",
   "color",
-  "effort",
   "initialPrompt",
 ]);
 

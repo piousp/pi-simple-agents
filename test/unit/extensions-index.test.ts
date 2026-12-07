@@ -89,6 +89,7 @@ function makeFakePi() {
   const messageRenderers = new Map<string, (...args: any[]) => unknown>();
   const handlers = new Map<string, (...args: any[]) => unknown>();
   const sentMessages: Array<{ message: unknown; options: unknown }> = [];
+  const appendUsageCalls: unknown[] = [];
   const tools = new Map<string, any>();
   return {
     registerTool: (cfg: any) => {
@@ -101,6 +102,9 @@ function makeFakePi() {
       return () => handlers.delete(event);
     },
     sendMessage: (message: unknown, options?: unknown) => sentMessages.push({ message, options }),
+    // Host usage seam: the wiring records each settled job's attested spend
+    // through pi.appendUsage(); tests read the recorded calls here.
+    appendUsage: (record: unknown) => appendUsageCalls.push(record),
     // Host settings seam: the peek overlay's render prefs read
     // hideThinkingBlock through pi.getSettings(); tests that need a specific
     // value override this in place.
@@ -109,6 +113,7 @@ function makeFakePi() {
     messageRenderers,
     handlers,
     sentMessages,
+    appendUsageCalls,
     // Every registered tool, keyed by name (the job tool's tests need it).
     tools,
     get tool() {
@@ -2738,6 +2743,96 @@ test("wiring: /subagents clear does not touch the footer status line", async () 
   assert.deepEqual(ctx.setStatusCalls, []);
 });
 
+// --- pi.appendUsage recording of settled subagent spend ---
+
+test("wiring: a settled job with spend but no attested provider/model records nothing", async (t) => {
+  const fixture = makeAgentFixture(t);
+  const pi = makeFakePi();
+  const { session, listeners, emit } = hangingStreamingSession();
+  const modelRuntime = { isUsingSubscription: () => false, getModel: () => ({ fake: true }) } as unknown as ModelRuntime;
+  const createSession = async () => ({ session } as any);
+  await extensionFactory(pi as unknown as ExtensionAPI, () => Promise.resolve(modelRuntime), createSession, fixture.paths);
+
+  const launchCtx = fakeExecuteCtx({ cwd: fixture.cwd });
+  const result = await pi.tool.execute("call-usage-unattested", { agent: "scout", task: "x" }, undefined, undefined, launchCtx);
+  await waitUntil(() => listeners.length > 0);
+  // A toolResult's own usage: tokens spent with no assistant reply, so the run
+  // has no provider/model to attest.
+  emit([
+    { type: "message_end", message: { role: "toolResult", usage: { input: 3, output: 0, cacheRead: 0, cacheWrite: 0, cost: { total: 0 } } } },
+  ]);
+
+  const settleCtx = fakeCommandCtx();
+  await pi.commands.get("subagents")!.handler(`cancel ${(result.details as { jobId: string }).jobId}`, settleCtx);
+  await waitUntil(() => pi.sentMessages.length > 0);
+
+  assert.deepEqual(pi.appendUsageCalls, []);
+  // The tokens did reach the footer accumulator: what is missing is the
+  // attestation, not the spend.
+  assert.match(settleCtx.setStatusCalls.at(-1)!.text!, /3 tok/);
+});
+
+test("wiring: a zero-usage run or a job that never reached the model records nothing", async (t) => {
+  const fixture = makeAgentFixture(t);
+  const pi = makeFakePi();
+  const { session, listeners, emit } = hangingStreamingSession();
+  const modelRuntime = { isUsingSubscription: () => false, getModel: () => ({ fake: true }) } as unknown as ModelRuntime;
+  let sessions = 0;
+  const createSession = async () => {
+    sessions += 1;
+    if (sessions === 1) return { session } as any;
+    throw new Error("no session for this run");
+  };
+  await extensionFactory(pi as unknown as ExtensionAPI, () => Promise.resolve(modelRuntime), createSession, fixture.paths);
+
+  const launchCtx = fakeExecuteCtx({ cwd: fixture.cwd });
+  const zeroUsage = await pi.tool.execute("call-usage-zero", { agent: "scout", task: "x" }, undefined, undefined, launchCtx);
+  await waitUntil(() => listeners.length > 0);
+  emit([
+    { type: "message_end", message: { role: "assistant", provider: "anthropic", model: "claude-sonnet-4", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: { total: 0 } } } },
+  ]);
+  await pi.commands.get("subagents")!.handler(`cancel ${(zeroUsage.details as { jobId: string }).jobId}`, fakeCommandCtx());
+  await waitUntil(() => pi.sentMessages.length > 0);
+  assert.deepEqual(pi.appendUsageCalls, []);
+
+  // Second job: createSession throws, so the run never spends a token.
+  await pi.tool.execute("call-usage-errored", { agent: "scout", task: "y" }, undefined, undefined, launchCtx);
+  await waitUntil(() => pi.sentMessages.length > 1);
+  assert.deepEqual(pi.appendUsageCalls, []);
+});
+
+test("wiring: a settled job with attested usage records exactly one appendUsage entry", async (t) => {
+  const fixture = makeAgentFixture(t);
+  const pi = makeFakePi();
+  const { session, listeners, emit } = hangingStreamingSession();
+  const modelRuntime = { isUsingSubscription: () => false, getModel: () => ({ fake: true }) } as unknown as ModelRuntime;
+  const createSession = async () => ({ session } as any);
+  await extensionFactory(pi as unknown as ExtensionAPI, () => Promise.resolve(modelRuntime), createSession, fixture.paths);
+
+  const launchCtx = fakeExecuteCtx({ cwd: fixture.cwd });
+  const result = await pi.tool.execute("call-usage-recorded", { agent: "scout", task: "x" }, undefined, undefined, launchCtx);
+  await waitUntil(() => listeners.length > 0);
+  emit([
+    { type: "message_end", message: { role: "assistant", provider: "anthropic", model: "claude-sonnet-4", usage: { input: 7, output: 3, cacheRead: 0, cacheWrite: 0, cost: { total: 0.005 } } } },
+  ]);
+
+  await pi.commands.get("subagents")!.handler(`cancel ${(result.details as { jobId: string }).jobId}`, fakeCommandCtx());
+  await waitUntil(() => pi.sentMessages.length > 0);
+
+  assert.deepEqual(pi.appendUsageCalls, [
+    {
+      kind: "subagent",
+      provider: "anthropic",
+      model: "claude-sonnet-4",
+      note: "scout",
+      usage: {
+        input: 7, output: 3, cacheRead: 0, cacheWrite: 0, totalTokens: 10,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.005 },
+      },
+    },
+  ]);
+});
+
 // --- /subagents retry | continue ---
 
 // relaunchRunId: kind-namespaced, per-attempt unique, and never longer than
@@ -3062,9 +3157,10 @@ test("wiring: /subagents retry with recorded params reconstructs them, re-valida
   assert.deepEqual(launches[0].sessionOptions.model, { resolvedRef: "zprov/zmodel-rec" });
   assert.equal(launches[0].sessionOptions.thinkingLevel, "high");
   // …plus the names runSingleTask's child-tool extras grant this child: the
-  // recorded whitelist arrives first, then the injected callback tool and the
-  // job tool (src/callback-tool.ts).
-  assert.deepEqual(launches[0].sessionOptions.tools, ["subagent", "subagent_callback", "subagent_job"]);
+  // recorded whitelist arrives first, then the injected callback tool, the
+  // budget tool (the recorded maxTurns is a defined budget) and the job tool
+  // (src/callback-tool.ts, src/budget.ts).
+  assert.deepEqual(launches[0].sessionOptions.tools, ["subagent", "subagent_callback", "subagent_budget", "subagent_job"]);
   // Recorded maxTurns smoke: the extra session subscription is the turn
   // counter, which resolveMaxTurns only installs for a resolved maxTurns —
   // its counter starts at zero in the fresh (forked or new) session, so the

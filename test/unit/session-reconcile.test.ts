@@ -149,6 +149,18 @@ test("sumUsageTotals: assistant + toolResult + compaction/branch_summary + usage
   approx(totals.cost, 0.1625, "cost");
 });
 
+test("sumUsageTotals: subagent usage entries are skipped, the other usage entries still count", () => {
+  const entries = parseSessionEntries(jsonl(
+    HEADER,
+    assistantMessage({ usage: { input: 10, cost: { total: 0.1 } } }),
+    { type: "usage", kind: "cache_warm", usage: { input: 5, cost: { total: 0.05 } } },
+    { type: "usage", kind: "subagent", provider: "anthropic", model: "claude-sonnet-4", usage: { input: 1000, cost: { total: 0.5 } } },
+  ));
+  const totals = sumUsageTotals(entries);
+  assert.equal(totals.input, 15);
+  approx(totals.cost, 0.15, "cost");
+});
+
 // --- usageCostBreakdown ------------------------------------------------------
 
 test("usageCostBreakdown: provider/responseModel ?? model for assistants, Tools/summaries for the rest, zero rows filtered, cost desc", () => {
@@ -648,6 +660,76 @@ test("buildSubagentSessionReport: mainEntries with no child runs still expose ma
   assert.deepEqual(report.runs, []);
   assert.deepEqual(report.main!.totals, { input: 110, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0.75 });
   assert.deepEqual(report.combined, report.main!.totals);
+});
+
+// The parent's own extension writes one kind:"subagent" usage entry per
+// settled job; that spend is counted from the child's file, not from MAIN's
+// entries.
+test("buildSubagentSessionReport: mainEntries skip their subagent usage entries, so combined counts the child once", () => {
+  const files = {
+    "/m/session.jsonl": jsonl(
+      HEADER,
+      subagentResult({
+        jobId: "S1", runId: "call-c", status: "completed",
+        task: { agent: "scout", task: "x" },
+        isError: false,
+      }),
+    ),
+    "/m/session/call-c/run-0/session.jsonl": jsonl(
+      HEADER,
+      assistantMessage({ provider: "anthropic", model: "child", usage: { input: 100, output: 10, cost: { total: 0.2 } } }),
+    ),
+  };
+  const mainEntries = parseSessionEntries(jsonl(
+    HEADER,
+    assistantMessage({ provider: "anthropic", model: "main", usage: { input: 10, output: 1, cost: { total: 0.05 } } }),
+    { type: "usage", kind: "subagent", provider: "anthropic", model: "child", note: "scout", usage: { input: 100, output: 10, cost: { total: 0.2 } } },
+  ));
+
+  const report = buildSubagentSessionReport("/m/session.jsonl", memFs(files), undefined, mainEntries);
+
+  // MAIN is this session's own spend, without the recorded child spend.
+  assert.equal(report.main!.totals.input, 10);
+  approx(report.main!.totals.cost, 0.05, "main cost");
+  // COMBINED is MAIN plus the child's own file: the child's 100 tokens land once.
+  assert.equal(report.combined!.input, 110);
+  approx(report.combined!.cost, 0.25, "combined cost");
+});
+
+// A child that launched a grandchild of its own carries the grandchild's
+// kind:"subagent" entry in its file; the walk reads the grandchild's file too,
+// so that spend must land once.
+test("buildSubagentSessionReport: a child's subagent entry and the grandchild's file count the grandchild once", () => {
+  const files = {
+    "/g/session.jsonl": jsonl(
+      HEADER,
+      subagentResult({
+        jobId: "S1", runId: "call-c", status: "completed",
+        task: { agent: "scout", task: "x" },
+        isError: false,
+      }),
+    ),
+    "/g/session/call-c/run-0/session.jsonl": jsonl(
+      HEADER,
+      assistantMessage({ provider: "anthropic", model: "child", usage: { input: 100, output: 0, cost: { total: 0.2 } } }),
+      { type: "usage", kind: "subagent", provider: "anthropic", model: "grandchild", note: "synthesizer", usage: { input: 50, output: 0, cost: { total: 0.1 } } },
+      subagentResult({
+        jobId: "S2", runId: "call-g", status: "completed",
+        task: { agent: "synthesizer", task: "y" },
+        isError: false,
+      }),
+    ),
+    "/g/session/call-c/run-0/session/call-g/run-0/session.jsonl": jsonl(
+      HEADER,
+      assistantMessage({ provider: "anthropic", model: "grandchild", usage: { input: 50, output: 0, cost: { total: 0.1 } } }),
+    ),
+  };
+
+  const report = buildSubagentSessionReport("/g/session.jsonl", memFs(files));
+
+  assert.equal(report.runs.length, 2);
+  assert.equal(report.totals.input, 150);
+  approx(report.totals.cost, 0.3, "totals cost");
 });
 
 // --- buildRelaunchCandidates (the /subagents retry|continue candidate set) ---
