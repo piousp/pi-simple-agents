@@ -17,7 +17,7 @@ import { createJobRegistry, createSettleBarrier, isActive, type JobSnapshot, typ
 import { createJobWidget } from "../src/job-widget.ts";
 import { buildJobListText, buildJobStatusText, buildSubagentSessionText, buildSubagentStatusText, buildHelpText, parseSubagentsCommand, describeCancelResult, describeInjectResult, describeClearResult, jobNotFoundText, NO_JOBS_TEXT, resolveAutoTarget, resolveActiveTarget, ambiguousJobsText, buildRelaunchCandidatesText, buildRelaunchResultText, resolveRelaunchTarget, relaunchNotFoundText, notContinuableText, consumedOrphanText, noTaskText, agentNameNotOnDiskText, isConsumedOrphan, outOfRangeRelaunchFields, NO_RETRYABLE_RUNS_TEXT, NO_CONTINUABLE_RUNS_TEXT, type SubagentStatusAccumulator, type RelaunchKind } from "../src/job-view.ts";
 import { toAggregatedUsage, type RunUsage } from "../src/usage.ts";
-import { addUsageToTotals, buildSubagentSessionReport, buildRelaunchCandidates, type ReconcileFs, type SessionEntry, type SubagentRelaunchCandidate } from "../src/session-reconcile.ts";
+import { addUsageToTotals, buildSubagentSessionReport, buildRelaunchCandidates, SUBAGENT_USAGE_KIND, type ReconcileFs, type SessionEntry, type SubagentRelaunchCandidate } from "../src/session-reconcile.ts";
 import { childSessionDir, expectedChildSessionFile, runIdDirName } from "../src/subagent-session.ts";
 import { processJobTree, type JobTreeHub } from "../src/job-tree.ts";
 import type { AgentConfig } from "../src/agents.ts";
@@ -25,7 +25,7 @@ import { createPeekManager } from "../src/peek-window.ts";
 import { createFileSessionHistory, resolveSessionHistoryFile, type SessionHistory } from "../src/session-history.ts";
 import { PLAIN_THEME, type ProgressTheme } from "../src/progress.ts";
 import { buildSubagentToolDescription, SUBAGENT_JOB_DESCRIPTION } from "../src/tool-description.ts";
-import { toErrorMessage } from "../src/warn.ts";
+import { toErrorMessage, WARN_PREFIX } from "../src/warn.ts";
 
 // Footer status-line key for the running subagent-spend total, set through
 // ctx.ui.setStatus (namespaced like the jobs widget key, src/job-widget.ts).
@@ -214,7 +214,7 @@ function settledUsageRecord(usage: RunUsage | undefined, agent: string): UsageRe
   if (aggregated === undefined || usage === undefined) return undefined;
   if (usage.provider === undefined || usage.model === undefined) return undefined;
   if (aggregated.totalTokens === 0 && aggregated.cost.total === 0) return undefined;
-  return { kind: "subagent", provider: usage.provider, model: usage.model, usage: aggregated, note: agent };
+  return { kind: SUBAGENT_USAGE_KIND, provider: usage.provider, model: usage.model, usage: aggregated, note: agent };
 }
 
 // The job registry's onQuestion hook, sibling of deliverJobResult above and
@@ -471,7 +471,15 @@ export default async function (
       const usage = "result" in job.state ? job.state.result.usage : undefined;
       addUsageToTotals(statusAcc, usage);
       const usageRecord = settledUsageRecord(usage, job.task.agent);
-      if (usageRecord !== undefined) pi.appendUsage(usageRecord);
+      if (usageRecord !== undefined) {
+        // A failed session write must not cost this settle its status line and
+        // its child-branch cleanup (the registry only catches what escapes).
+        try {
+          pi.appendUsage(usageRecord);
+        } catch (error) {
+          console.warn(`${WARN_PREFIX}failed to record a subagent's usage in this session: ${toErrorMessage(error)}`);
+        }
+      }
       uiRef?.ui?.setStatus(STATUS_KEY, buildSubagentStatusText(statusAcc));
       // The branch belongs to this job: its child session is done once the job
       // settles, and a child run that never bound extensions emits no

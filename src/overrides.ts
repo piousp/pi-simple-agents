@@ -4,7 +4,13 @@ import { WARN_PREFIX } from "./warn.ts";
 
 export const MAX_TURNS_LIMIT = 100;
 
-export const MAX_TIMEOUT_MS = 86_400_000; // 24h: the ceiling for every layer (frontmatter/settings/param) and the deadline an agent without `timeoutMs` runs to.
+/** The one ceiling every timeout layer shares, and the deadline an agent without `timeoutMs` runs to. */
+export const MAX_TIMEOUT_MS = 86_400_000;
+
+/** Clamps a positive timeout to the ceiling, for every site that resolves one. */
+export function clampTimeoutMs(value: number): number {
+  return Math.min(value, MAX_TIMEOUT_MS);
+}
 
 /** Finite and strictly positive: the shape every timeout layer agrees on. */
 export function isPositiveFiniteNumber(value: unknown): value is number {
@@ -38,7 +44,7 @@ export function isValidMaxTurns(value: unknown): value is number {
 export function configuredBudget(agent: { maxTurns?: number; timeoutMs?: number }): ConfiguredBudget | undefined {
   const budget: { maxTurns?: number; timeoutMs?: number } = {};
   if (isValidMaxTurns(agent.maxTurns)) budget.maxTurns = agent.maxTurns;
-  if (isPositiveFiniteNumber(agent.timeoutMs)) budget.timeoutMs = Math.min(agent.timeoutMs, MAX_TIMEOUT_MS);
+  if (isPositiveFiniteNumber(agent.timeoutMs)) budget.timeoutMs = clampTimeoutMs(agent.timeoutMs);
   if (budget.maxTurns === undefined && budget.timeoutMs === undefined) return undefined;
   return budget;
 }

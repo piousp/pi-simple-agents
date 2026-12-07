@@ -262,3 +262,25 @@ test("formatRunUsage: CH is shown for a cache-write-only run (no cache reads yet
   });
   assert.equal(line, "W5 CH0.0%");
 });
+
+test("applyUsageEvent: a child's compaction usage is folded without attesting provider or model", () => {
+  let acc = applyUsageEvent(emptyUsage(), assistantEnd({ input: 10, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 }, "anthropic", "m"));
+  acc = applyUsageEvent(acc, {
+    type: "compaction_end",
+    reason: "threshold",
+    result: { summary: "s", firstKeptEntryId: "e1", tokensBefore: 1, usage: { input: 5, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 7, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.25 } } },
+    aborted: false,
+    willRetry: false,
+  } as any);
+  assert.equal(acc.input, 15);
+  assert.equal(acc.output, 2);
+  assert.equal(acc.cost, 0.25);
+  assert.equal(acc.provider, "anthropic");
+  assert.equal(acc.model, "m");
+});
+
+test("applyUsageEvent: a compaction_end with no result usage leaves the accumulator untouched", () => {
+  const initial = applyUsageEvent(emptyUsage(), assistantEnd({ input: 10, output: 5, cacheRead: 0, cacheWrite: 0, cost: 0.01 }));
+  const acc = applyUsageEvent(initial, { type: "compaction_end", reason: "manual", result: undefined, aborted: false, willRetry: false } as any);
+  assert.deepEqual(acc, initial);
+});

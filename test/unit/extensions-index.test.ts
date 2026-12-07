@@ -4088,3 +4088,31 @@ test("wiring: the subagent-question message renderer renders an unknown job's qu
   assert.match(text, /bg:toolPendingBg/);
   assert.doesNotMatch(text, /\u00b7 answered|\u00b7 no answer|\u00b7 cancelled/);
 });
+
+test("wiring: a failed pi.appendUsage does not cost the settle its footer status line", async (t) => {
+  const fixture = makeAgentFixture(t);
+  const pi = makeFakePi();
+  // A session write can reject (e.g. disk full); the usage entry must not take
+  // the status line and the child-branch cleanup down with it.
+  pi.appendUsage = () => {
+    throw new Error("disk full");
+  };
+  const { session, listeners, emit } = hangingStreamingSession();
+  const modelRuntime = { isUsingSubscription: () => false, getModel: () => ({ fake: true }) } as unknown as ModelRuntime;
+  const createSession = async () => ({ session } as any);
+  await extensionFactory(pi as unknown as ExtensionAPI, () => Promise.resolve(modelRuntime), createSession, fixture.paths);
+
+  const launchCtx = fakeExecuteCtx({ cwd: fixture.cwd });
+  const result = await pi.tool.execute("call-usage-write-fails", { agent: "scout", task: "x" }, undefined, undefined, launchCtx);
+  await waitUntil(() => listeners.length > 0);
+  emit([
+    { type: "message_end", message: { role: "assistant", provider: "anthropic", model: "claude-sonnet-4", usage: { input: 5, output: 2, cacheRead: 0, cacheWrite: 0, cost: { total: 0.001 } } } },
+  ]);
+
+  const settleCtx = fakeCommandCtx();
+  await pi.commands.get("subagents")!.handler(`cancel ${(result.details as { jobId: string }).jobId}`, settleCtx);
+  await waitUntil(() => pi.sentMessages.length > 0);
+
+  assert.equal(settleCtx.setStatusCalls.length, 1);
+  assert.match(settleCtx.setStatusCalls[0]!.text!, /7 tok/);
+});

@@ -5,7 +5,7 @@ import { toSubagentToolEvent, toStreamPhaseEvent } from "./progress.ts";
 import { toErrorMessage, WARN_PREFIX } from "./warn.ts";
 import { applyUsageEvent, emptyUsage, toRunUsage, type UsageAccumulator, type RunUsage } from "./usage.ts";
 import { missingRequestedTools, needsExtensionBinding } from "./extension-binding.ts";
-import { isPositiveFiniteNumber, isValidMaxTurns, isValidModelRef, MAX_TIMEOUT_MS } from "./overrides.ts";
+import { clampTimeoutMs, isPositiveFiniteNumber, isValidMaxTurns, isValidModelRef, MAX_TIMEOUT_MS } from "./overrides.ts";
 
 interface AgentRunResultBase {
   agent: string;
@@ -123,7 +123,7 @@ export function resolveTimeoutMs(value: unknown): number {
   }
   if (value <= MAX_TIMEOUT_MS) return value;
   console.warn(`${WARN_PREFIX}timeoutMs ${value} exceeds the maximum of ${MAX_TIMEOUT_MS}ms, clamping`);
-  return MAX_TIMEOUT_MS;
+  return clampTimeoutMs(value);
 }
 
 // (MAX_TURNS_LIMIT/isValidMaxTurns live in src/overrides.ts, the single home
@@ -633,7 +633,7 @@ export function runAgentViaSdk(
         // never actually prompt into.
         options.onSessionReady?.(agentSession);
 
-        if (options.budgetState) options.budgetState.promptStartedAt = Date.now();
+        if (options.budgetState) options.budgetState.promptStartedAt = now();
         await runWithTimeoutAndAbort(
           agentSession,
           task,

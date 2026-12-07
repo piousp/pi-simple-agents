@@ -184,14 +184,14 @@ function agentWith(overrides: Partial<AgentConfig> = {}): AgentConfig {
 test("resolveChildTools: an agent that defines maxTurns gets the budget tool injected and enabled", () => {
   const extras = resolveChildTools(agentWith({ maxTurns: 5 }), false);
 
-  assert.equal(extras.injectBudget, true);
+  assert.deepEqual(extras.budget, { maxTurns: 5 });
   assert.ok(extras.extraToolNames.includes(SUBAGENT_BUDGET_TOOL_NAME));
 });
 
 test("resolveChildTools: an agent that defines only timeoutMs gets the budget tool injected too", () => {
   const extras = resolveChildTools(agentWith({ timeoutMs: 60_000 }), false);
 
-  assert.equal(extras.injectBudget, true);
+  assert.deepEqual(extras.budget, { timeoutMs: 60_000 });
   assert.ok(extras.extraToolNames.includes(SUBAGENT_BUDGET_TOOL_NAME));
 });
 
@@ -201,14 +201,14 @@ test("resolveChildTools: an agent that defines only timeoutMs gets the budget to
 test("resolveChildTools: an agent that defines no maxTurns and no timeoutMs gets no budget tool at all", () => {
   const extras = resolveChildTools(agentWith(), false);
 
-  assert.equal(extras.injectBudget, false);
+  assert.equal(extras.budget, undefined);
   assert.equal(extras.extraToolNames.includes(SUBAGENT_BUDGET_TOOL_NAME), false);
 });
 
 test("resolveChildTools: disallowedTools subagent_budget withdraws the injected budget tool", () => {
   const extras = resolveChildTools(agentWith({ maxTurns: 5, disallowedTools: [SUBAGENT_BUDGET_TOOL_NAME] }), false);
 
-  assert.equal(extras.injectBudget, false);
+  assert.equal(extras.budget, undefined);
   assert.equal(extras.extraToolNames.includes(SUBAGENT_BUDGET_TOOL_NAME), false);
 });
 

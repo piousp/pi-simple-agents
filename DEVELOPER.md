@@ -1921,10 +1921,11 @@ session. Four pieces:
    the tool is injected, so the model knows the budget exists without depending on the agent's own
    system prompt, and it survives `systemPromptMode: "replace"`.
 
-Injection goes through the established child-tool seam: `resolveChildTools` returns
-`injectBudget`, `runSingleTask` builds the tool into `customTools` and the name rides
+Injection goes through the established child-tool seam: `resolveChildTools` returns the
+child's `budget` (the limits it may report, or `undefined` when the name is denied),
+`runSingleTask` builds the tool into `customTools` and the name rides
 `extraToolNames`; `disallowedTools: subagent_budget` withholds it
-(`configuredBudget(agent) !== undefined && !denied(...)`). Unlike `subagent_job`, no `excludeTools`
+(`budget = denied(...) ? undefined : configuredBudget(agent)`). Unlike `subagent_job`, no `excludeTools`
 entry is needed: the tool is never registered unconditionally, so not injecting it is the
 withholding. `SUBAGENT_BUDGET_TOOL_NAME` is also in `PACKAGE_TOOL_NAMES`, so a `tools:` list that
 names it never trips the fail-loud requested-tools check.
@@ -2298,6 +2299,9 @@ Pure functions backing the per-subagent-run consumption footer (tokens, cache, c
   `cost.total` only; `kind` is deliberately not filtered (a `cache_warm` entry is spend too, and the
   child session file counts it the same way). Assistant messages never arrive as `entry_appended`,
   so there is no overlapping path to dedupe.
+- `compaction_end` with a `result.usage` folds the same way: a compaction entry is persisted without
+  the `entry_appended` event, so without this branch a child's summary-generation spend would be
+  missing from the parent's record while `/subagents session` still counted it from the child file.
 - `toRunUsage` maps the accumulator plus the session's `ContextUsage` (read via
   `AgentSession.getContextUsage()`, see [AgentRunResult](#agentrunresult)) into the immutable
   `RunUsage` snapshot attached to `AgentRunResult`. The subscription predicate

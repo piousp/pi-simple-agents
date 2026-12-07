@@ -292,15 +292,17 @@ export function parseSessionEntries(text: string): SessionEntry[] {
 // Which usage blob an entry contributes to session totals, mirroring pi's
 // getSessionStats: assistant messages, toolResult messages carrying nested
 // usage, compaction/branch_summary entries, and bare type:"usage" entries.
-// Except a bare "usage" entry of kind "subagent": that spend belongs to the
-// child run's own file, which the walk below already counts.
+// Except a bare "usage" entry of kind SUBAGENT_USAGE_KIND: that spend belongs
+// to the child run's own file, which the walk below already counts.
+export const SUBAGENT_USAGE_KIND = "subagent";
+
 function usageSourceOf(entry: SessionEntry): SessionUsageShape | undefined {
   const message = messageOf(entry);
   if (message) {
     if (message.role === "assistant" || message.role === "toolResult") return message.usage;
     return undefined;
   }
-  if (entry.type === "usage" && entry.kind === "subagent") return undefined;
+  if (entry.type === "usage" && entry.kind === SUBAGENT_USAGE_KIND) return undefined;
   if (entry.type === "compaction" || entry.type === "branch_summary" || entry.type === "usage") {
     return (entry as CompactionLikeEntry).usage;
   }

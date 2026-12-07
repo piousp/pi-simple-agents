@@ -7,7 +7,6 @@ import type { CallbackChannel } from "./background-jobs.ts";
 import { createSubagentBudgetTool } from "./budget.ts";
 import { createSubagentCallbackTool } from "./callback-tool.ts";
 import { resolveChildTools } from "./extension-binding.ts";
-import { configuredBudget } from "./overrides.ts";
 import { runAgentViaSdk, type AgentRunResult, type RunAgentViaSdkOptions, type RunBudgetState } from "./run.ts";
 import type { ProgressTracker } from "./progress.ts";
 import { buildLoaderOptions } from "./loader-config.ts";
@@ -123,8 +122,7 @@ export async function runSingleTask(
   // Resolved on the EFFECTIVE agent: a per-call `tools:` override changes what
   // this child may reach, so the extras follow the override, not the file.
   const extras = resolveChildTools(effectiveAgent, disallowChildCallback === true);
-  const budget = configuredBudget(effectiveAgent);
-  const budgetState: RunBudgetState | undefined = extras.injectBudget ? { turnCount: 0 } : undefined;
+  const budgetState: RunBudgetState | undefined = extras.budget !== undefined ? { turnCount: 0 } : undefined;
   // undefined (never an empty array) when nothing is injected: the SDK option
   // and the allowlist merge both read absence as "no extras". A channel is not
   // enough on its own — the extras' verdict and the channel must both be there.
@@ -139,7 +137,7 @@ export async function runSingleTask(
     // Q2: loader warnings (eager + skills-closure-appended during reload())
     // are emitted in ONE point, right after reload() resolves, before any
     // run work — the warnings array is live (see LoaderOptionsResult).
-    const loaderOptions = buildLoaderOptions(effectiveAgent, cwd, homeDir, extras.injectBudget ? budget : undefined);
+    const loaderOptions = buildLoaderOptions(effectiveAgent, cwd, homeDir, extras.budget);
     const resourceLoader = new DefaultResourceLoader(loaderOptions.options);
     await resourceLoader.reload();
     emitWarnings(loaderOptions.warnings);

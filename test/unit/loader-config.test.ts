@@ -406,3 +406,11 @@ test("buildLoaderOptions: a budget line reaches the prompt in replace mode too, 
   assert.deepEqual(appended.options.appendSystemPromptOverride!(["base"]).slice(0, 2), ["base", "X"]);
   assert.equal(appended.options.appendSystemPromptOverride!(["base"]).length, 3);
 });
+
+test("buildLoaderOptions: a single-turn budget reads '1 model turn', not 'turns'", () => {
+  const result = buildLoaderOptions(baseAgent(), "/some/cwd", "/some/home", { maxTurns: 1 });
+  const appended = result.options.appendSystemPromptOverride!(["base"]);
+
+  assert.match(appended[1]!, /at most 1 model turn\./);
+  assert.doesNotMatch(appended[1]!, /1 model turns/);
+});

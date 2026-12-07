@@ -97,7 +97,7 @@ function buildSkillsOverride(
 
 function budgetPromptLine(budget: ConfiguredBudget): string {
   const limits = [
-    ...(budget.maxTurns === undefined ? [] : [`at most ${budget.maxTurns} model turns`]),
+    ...(budget.maxTurns === undefined ? [] : [`at most ${budget.maxTurns} model ${budget.maxTurns === 1 ? "turn" : "turns"}`]),
     ...(budget.timeoutMs === undefined ? [] : [`${budget.timeoutMs} ms of prompt time`]),
   ].join(" and ");
   return `Budget for this run: ${limits}. One turn is one model response plus its tool calls. ` +

@@ -9,8 +9,7 @@ function turnsLine(turnCount: number, maxTurns: number | undefined): string {
 }
 
 function timeLine(state: RunBudgetState, t: number): string {
-  if (state.promptStartedAt === undefined) return "Time: not started";
-  if (state.timeoutMs === undefined) return "Time: unknown";
+  if (state.promptStartedAt === undefined || state.timeoutMs === undefined) return "Time: not started";
   const deadline = state.promptStartedAt + state.timeoutMs;
   const elapsed = Math.max(0, t - state.promptStartedAt);
   return `Time: ${elapsed} of ${state.timeoutMs} ms elapsed (${Math.max(0, deadline - t)} ms remaining)`;

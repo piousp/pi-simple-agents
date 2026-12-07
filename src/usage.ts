@@ -108,17 +108,17 @@ function addUsage(acc: UsageAccumulator, usage: MessageUsage, attestation: Attes
 
 // Only `message_end` carries the message's final usage; `message_start` and
 // `turn_end` re-emit the same message (start with a partial/duplicate, end
-// with the same final one) and would double-count if included.
+// with the same final one) and would double-count if included. Two other
+// events carry spend that the run's messages do not: a child session's own
+// subagent usage arrives as an appended `usage` entry, and its compaction
+// spend arrives on `compaction_end` (a compaction entry is persisted without
+// the `entry_appended` event). Neither attests a provider/model.
 export function applyUsageEvent(acc: UsageAccumulator, event: AgentSessionEvent): UsageAccumulator {
   if (event.type === "entry_appended") {
-    const entry = event.entry;
-    if (entry.type !== "usage") return acc;
-    return {
-      ...addTokenCounts(acc, entry.usage),
-      cost: acc.cost + entry.usage.cost.total,
-      provider: acc.provider,
-      model: acc.model,
-    };
+    return event.entry.type === "usage" ? addUsage(acc, event.entry.usage, undefined) : acc;
+  }
+  if (event.type === "compaction_end") {
+    return event.result?.usage !== undefined ? addUsage(acc, event.result.usage, undefined) : acc;
   }
   if (event.type !== "message_end") return acc;
   const message = event.message;
