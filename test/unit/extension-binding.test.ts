@@ -3,11 +3,14 @@ import assert from "node:assert/strict";
 import {
   needsExtensionBinding,
   PACKAGE_TOOL_NAMES,
+  resolveChildTools,
+  SUBAGENT_BUDGET_TOOL_NAME,
   SUBAGENT_TOOL_NAME,
   SUBAGENT_JOB_TOOL_NAME,
   missingRequestedTools,
   type ToolSource,
 } from "../../src/extension-binding.ts";
+import type { AgentConfig } from "../../src/agents.ts";
 
 // Shapes mirror what pi 0.99's AgentSession.getAllTools() really returns:
 // base tools and built-in extension tools are all origin "top-level" +
@@ -158,4 +161,62 @@ test("missingRequestedTools: inert names and the subagent tool are still never m
 test("missingRequestedTools: a pattern's regex metacharacters are literal (a.b* does not match aXb)", () => {
   assert.deepEqual(missingRequestedTools([{ name: "aXb1", sourceInfo: { origin: "top-level" } } as ToolSource], ["a.b*"]), ["a.b*"]);
   assert.deepEqual(missingRequestedTools([{ name: "a.b1", sourceInfo: { origin: "top-level" } } as ToolSource], ["a.b*"]), []);
+});
+
+// --- resolveChildTools: the budget tool's injection ---
+
+// Only the fields resolveChildTools reads matter; the rest is the shape every
+// AgentConfig carries (same values the other suites' makeAgent uses).
+function agentWith(overrides: Partial<AgentConfig> = {}): AgentConfig {
+  return {
+    name: "scout",
+    description: "finds things",
+    systemPromptMode: "append",
+    inheritProjectContext: true,
+    defaultReads: [],
+    source: "user",
+    filePath: "/agents/scout.md",
+    systemPrompt: "",
+    ...overrides,
+  };
+}
+
+test("resolveChildTools: an agent that defines maxTurns gets the budget tool injected and enabled", () => {
+  const extras = resolveChildTools(agentWith({ maxTurns: 5 }), false);
+
+  assert.deepEqual(extras.budget, { maxTurns: 5 });
+  assert.ok(extras.extraToolNames.includes(SUBAGENT_BUDGET_TOOL_NAME));
+});
+
+test("resolveChildTools: an agent that defines only timeoutMs gets the budget tool injected too", () => {
+  const extras = resolveChildTools(agentWith({ timeoutMs: 60_000 }), false);
+
+  assert.deepEqual(extras.budget, { timeoutMs: 60_000 });
+  assert.ok(extras.extraToolNames.includes(SUBAGENT_BUDGET_TOOL_NAME));
+});
+
+// Without a limit the tool has nothing to report: an injected tool that answers
+// "no limit / not started" is prompt weight for every run that never asked for
+// a budget.
+test("resolveChildTools: an agent that defines no maxTurns and no timeoutMs gets no budget tool at all", () => {
+  const extras = resolveChildTools(agentWith(), false);
+
+  assert.equal(extras.budget, undefined);
+  assert.equal(extras.extraToolNames.includes(SUBAGENT_BUDGET_TOOL_NAME), false);
+});
+
+test("resolveChildTools: disallowedTools subagent_budget withdraws the injected budget tool", () => {
+  const extras = resolveChildTools(agentWith({ maxTurns: 5, disallowedTools: [SUBAGENT_BUDGET_TOOL_NAME] }), false);
+
+  assert.equal(extras.budget, undefined);
+  assert.equal(extras.extraToolNames.includes(SUBAGENT_BUDGET_TOOL_NAME), false);
+});
+
+// The tool is injected per run, never registered for every child like the job
+// tool: a child whose frontmatter lists it must not fail the fail-loud check
+// for a name only the run's own injection can supply.
+test("missingRequestedTools: a requested subagent_budget is never reported missing", () => {
+  assert.equal(PACKAGE_TOOL_NAMES.has(SUBAGENT_BUDGET_TOOL_NAME), true);
+  assert.deepEqual(missingRequestedTools([], [SUBAGENT_BUDGET_TOOL_NAME, "mcp__srv__tool"]), ["mcp__srv__tool"]);
+  assert.deepEqual(missingRequestedTools([builtinTool("read")], ["read", SUBAGENT_BUDGET_TOOL_NAME]), []);
 });

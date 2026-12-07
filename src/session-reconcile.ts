@@ -292,12 +292,17 @@ export function parseSessionEntries(text: string): SessionEntry[] {
 // Which usage blob an entry contributes to session totals, mirroring pi's
 // getSessionStats: assistant messages, toolResult messages carrying nested
 // usage, compaction/branch_summary entries, and bare type:"usage" entries.
+// Except a bare "usage" entry of kind SUBAGENT_USAGE_KIND: that spend belongs
+// to the child run's own file, which the walk below already counts.
+export const SUBAGENT_USAGE_KIND = "subagent";
+
 function usageSourceOf(entry: SessionEntry): SessionUsageShape | undefined {
   const message = messageOf(entry);
   if (message) {
     if (message.role === "assistant" || message.role === "toolResult") return message.usage;
     return undefined;
   }
+  if (entry.type === "usage" && entry.kind === SUBAGENT_USAGE_KIND) return undefined;
   if (entry.type === "compaction" || entry.type === "branch_summary" || entry.type === "usage") {
     return (entry as CompactionLikeEntry).usage;
   }
@@ -783,11 +788,12 @@ export function buildSubagentSessionReport(
   // pi getSessionStats already used for every child file — called once on
   // the parent's own entries this time.
   const main = buildSessionUsageStats(mainEntries);
-  // No double counting, by construction: nothing injects subagent usage
-  // into the parent's countable entries. The settled run's completion
-  // message is a `custom_message` (usageSourceOf ignores it) and the launch
-  // ack's toolResult carries no usage, so MAIN's totals and the subagent
-  // totals never overlap; a dedupe guard here would be dead code (YAGNI).
+  // No double counting, by construction: the kind:"subagent" usage entries
+  // this session writes for its settled jobs are skipped by usageSourceOf
+  // (that spend lives in the child files the walk visits), the settled run's
+  // completion message is a `custom_message` (ignored) and the launch ack's
+  // toolResult carries no usage, so MAIN's totals and the subagent totals
+  // never overlap; a dedupe guard here would be dead code (YAGNI).
   const combined = emptyUsageTotals();
   addUsageToTotals(combined, main.totals);
   addUsageToTotals(combined, report.totals);

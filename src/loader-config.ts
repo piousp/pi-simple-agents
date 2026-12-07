@@ -7,6 +7,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { AgentConfig } from "./agents.ts";
 import { resolveDefaultReads } from "./default-reads.ts";
+import type { ConfiguredBudget } from "./overrides.ts";
 import { filterSkillsByName } from "./skills-filter.ts";
 import { WARN_PREFIX } from "./warn.ts";
 
@@ -94,14 +95,29 @@ function buildSkillsOverride(
   return { override };
 }
 
+function budgetPromptLine(budget: ConfiguredBudget): string {
+  const limits = [
+    ...(budget.maxTurns === undefined ? [] : [`at most ${budget.maxTurns} model ${budget.maxTurns === 1 ? "turn" : "turns"}`]),
+    ...(budget.timeoutMs === undefined ? [] : [`${budget.timeoutMs} ms of prompt time`]),
+  ].join(" and ");
+  return `Budget for this run: ${limits}. One turn is one model response plus its tool calls. ` +
+    "Call subagent_budget (no parameters) whenever needed to see what is left; plan the remaining work against it and converge before the budget runs out.";
+}
+
 export function buildLoaderOptions(
   agent: AgentConfig,
   cwd: string,
   homeDir: string,
+  budget?: ConfiguredBudget,
 ): LoaderOptionsResult {
   const agentsFiles = buildAgentsFilesOverride(agent, cwd, homeDir);
   const warnings: string[] = [...agentsFiles.warnings];
   const skills = buildSkillsOverride(agent, warnings);
+  const agentAppend = agent.systemPromptMode === "append" && agent.systemPrompt ? agent.systemPrompt : undefined;
+  const appendedLines = [
+    ...(agentAppend === undefined ? [] : [agentAppend]),
+    ...(budget === undefined ? [] : [budgetPromptLine(budget)]),
+  ];
 
   return {
     options: {
@@ -116,8 +132,8 @@ export function buildLoaderOptions(
           ? () => agent.systemPrompt
           : undefined,
       appendSystemPromptOverride:
-        agent.systemPromptMode === "append" && agent.systemPrompt
-          ? (base) => [...base, agent.systemPrompt]
+        appendedLines.length > 0
+          ? (base) => [...base, ...appendedLines]
           : undefined,
       agentsFilesOverride: agentsFiles.override,
       skillsOverride: skills.override,

@@ -4,9 +4,10 @@ import { createAgentSession, DefaultResourceLoader, SessionManager, type ModelRe
 import type { AgentConfig } from "./agents.ts";
 import { applyInvocationOverride } from "./agents.ts";
 import type { CallbackChannel } from "./background-jobs.ts";
+import { createSubagentBudgetTool } from "./budget.ts";
 import { createSubagentCallbackTool } from "./callback-tool.ts";
 import { resolveChildTools } from "./extension-binding.ts";
-import { runAgentViaSdk, type AgentRunResult, type RunAgentViaSdkOptions } from "./run.ts";
+import { runAgentViaSdk, type AgentRunResult, type RunAgentViaSdkOptions, type RunBudgetState } from "./run.ts";
 import type { ProgressTracker } from "./progress.ts";
 import { buildLoaderOptions } from "./loader-config.ts";
 import { danglingToolCalls } from "./session-reconcile.ts";
@@ -121,18 +122,22 @@ export async function runSingleTask(
   // Resolved on the EFFECTIVE agent: a per-call `tools:` override changes what
   // this child may reach, so the extras follow the override, not the file.
   const extras = resolveChildTools(effectiveAgent, disallowChildCallback === true);
+  const budgetState: RunBudgetState | undefined = extras.budget !== undefined ? { turnCount: 0 } : undefined;
   // undefined (never an empty array) when nothing is injected: the SDK option
   // and the allowlist merge both read absence as "no extras". A channel is not
   // enough on its own — the extras' verdict and the channel must both be there.
-  const customTools =
-    extras.injectCallback && callbackChannel !== undefined ? [createSubagentCallbackTool(callbackChannel)] : undefined;
+  const customTools = [
+    ...(extras.injectCallback && callbackChannel !== undefined ? [createSubagentCallbackTool(callbackChannel)] : []),
+    ...(budgetState !== undefined ? [createSubagentBudgetTool(budgetState)] : []),
+  ];
+  const injectedTools = customTools.length > 0 ? customTools : undefined;
   let usage: AgentRunResult["usage"];
 
   try {
     // Q2: loader warnings (eager + skills-closure-appended during reload())
     // are emitted in ONE point, right after reload() resolves, before any
     // run work — the warnings array is live (see LoaderOptionsResult).
-    const loaderOptions = buildLoaderOptions(effectiveAgent, cwd, homeDir);
+    const loaderOptions = buildLoaderOptions(effectiveAgent, cwd, homeDir, extras.budget);
     const resourceLoader = new DefaultResourceLoader(loaderOptions.options);
     await resourceLoader.reload();
     emitWarnings(loaderOptions.warnings);
@@ -177,9 +182,10 @@ export async function runSingleTask(
         // The callback tool's closure lives in THIS parent process, so the
         // question reaches the job that launched the run and its answer comes
         // back through the same channel (see src/callback-tool.ts).
-        customTools,
+        customTools: injectedTools,
         extraToolNames: extras.extraToolNames,
         excludedToolNames: extras.excludeToolNames,
+        budgetState,
       },
     );
     usage = result.usage;

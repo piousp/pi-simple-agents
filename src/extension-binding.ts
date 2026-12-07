@@ -1,6 +1,7 @@
 import type { SourceInfo } from "@earendil-works/pi-coding-agent";
 import type { AgentConfig } from "./agents.ts";
 import { CLAUDE_INERT_TOOLS } from "./claude-compat.ts";
+import { configuredBudget, type ConfiguredBudget } from "./overrides.ts";
 
 /**
  * Structural subset of the host's ToolInfo: the fields this module
@@ -17,8 +18,11 @@ export const SUBAGENT_TOOL_NAME = "subagent";
 /** The job-management tool this package registers alongside the subagent tool: status/list/cancel/steer/followUp/retry/continue over the same job registry. */
 export const SUBAGENT_JOB_TOOL_NAME = "subagent_job";
 
-/** The callback tool this package injects into a child session (src/callback-tool.ts builds it): it lets a subagent ask the agent that launched it a question and wait for the answer. The name lives here, beside the other two, because this module is the one that decides which names are the package's own — callback-tool.ts imports and re-exports it, so a module cycle never appears. */
+/** The callback tool this package injects into a child session (src/callback-tool.ts builds it): it lets a subagent ask the agent that launched it a question and wait for the answer. The name lives here, beside the other names, because this module is the one that decides which names are the package's own — callback-tool.ts imports and re-exports it, so a module cycle never appears. */
 export const SUBAGENT_CALLBACK_TOOL_NAME = "subagent_callback";
+
+/** The budget tool this package injects into a child session (src/budget.ts builds it): it reports the turns and the prompt time this run has left. Lives beside the other names for the same reason as the callback's. */
+export const SUBAGENT_BUDGET_TOOL_NAME = "subagent_budget";
 
 /** Every tool this package registers or injects itself. Excluded as a set from
     needsExtensionBinding and missingRequestedTools: a run whose toolset shows
@@ -32,6 +36,7 @@ export const PACKAGE_TOOL_NAMES: ReadonlySet<string> = new Set([
   SUBAGENT_TOOL_NAME,
   SUBAGENT_JOB_TOOL_NAME,
   SUBAGENT_CALLBACK_TOOL_NAME,
+  SUBAGENT_BUDGET_TOOL_NAME,
 ]);
 
 /**
@@ -119,6 +124,9 @@ export function missingRequestedTools(
     its allowlist, and the names to exclude. */
 export interface ChildToolExtras {
   readonly injectCallback: boolean;
+  /** The budget the child may report, or undefined when it gets no budget tool:
+      the limits the agent defines, unless SUBAGENT_BUDGET_TOOL_NAME is denied. */
+  readonly budget: ConfiguredBudget | undefined;
   readonly grantJobTool: boolean;
   readonly extraToolNames: readonly string[];
   /** Names the child session must exclude. The extension registers
@@ -130,7 +138,7 @@ export interface ChildToolExtras {
 
 /** The package's own tools a child session gets, resolved from the agent's own
     `tools:` allowlist and `disallowedTools:` denylist and from the
-    settings-level callback opt-out. The three names it reads are this module's
+    settings-level callback opt-out. The four names it reads are this module's
     constants, beside the matcher that reads the entries. */
 export function resolveChildTools(agent: AgentConfig, disallowChildCallback: boolean): ChildToolExtras {
   const denied = (name: string): boolean =>
@@ -140,10 +148,12 @@ export function resolveChildTools(agent: AgentConfig, disallowChildCallback: boo
     (agent.tools === undefined || matchesToolEntries(agent.tools, name)) && !denied(name);
 
   const injectCallback = !disallowChildCallback && !denied(SUBAGENT_CALLBACK_TOOL_NAME);
+  const budget = denied(SUBAGENT_BUDGET_TOOL_NAME) ? undefined : configuredBudget(agent);
   const grantJobTool = available(SUBAGENT_TOOL_NAME) && !denied(SUBAGENT_JOB_TOOL_NAME);
   const extraToolNames = [
     ...(injectCallback ? [SUBAGENT_CALLBACK_TOOL_NAME] : []),
+    ...(budget !== undefined ? [SUBAGENT_BUDGET_TOOL_NAME] : []),
     ...(grantJobTool ? [SUBAGENT_JOB_TOOL_NAME] : []),
   ];
-  return { injectCallback, grantJobTool, extraToolNames, excludeToolNames: grantJobTool ? [] : [SUBAGENT_JOB_TOOL_NAME] };
+  return { injectCallback, budget, grantJobTool, extraToolNames, excludeToolNames: grantJobTool ? [] : [SUBAGENT_JOB_TOOL_NAME] };
 }

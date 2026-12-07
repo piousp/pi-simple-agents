@@ -746,3 +746,66 @@ timeoutMs: 1800000
     'Field "maxTurns" must be an integer between 1 and 100; got 2.5 - value ignored.',
   ]);
 });
+
+// --- effort: Claude Code's `effort` frontmatter field is an alias of `thinking` ---
+
+test("effort given without thinking becomes the thinking level and stays verbatim on the frontmatter", () => {
+  const content = `---
+effort: high
+---
+body`;
+  const { frontmatter, warnings } = parseFrontmatter(content);
+
+  assert.equal(frontmatter.thinking, "high");
+  assert.equal(frontmatter.effort, "high");
+  assert.equal(warnings.length, 0);
+});
+
+test("non-scalar effort normalizes to undefined with a warning naming the field, leaving thinking unset", () => {
+  const content = `---
+effort:
+  - 1
+---
+body`;
+  const { frontmatter, warnings } = parseFrontmatter(content);
+
+  assert.equal(frontmatter.thinking, undefined);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /effort/);
+});
+
+test("thinking wins over effort when both are set, with a warning naming the ignored alias", () => {
+  const content = `---
+thinking: low
+effort: high
+---
+body`;
+  const { frontmatter, warnings } = parseFrontmatter(content);
+
+  assert.equal(frontmatter.thinking, "low");
+  assert.equal(frontmatter.effort, "high");
+  assert.deepEqual(warnings, [
+    'Field "effort" is an alias of "thinking"; both are set — "effort" ignored, "thinking" wins.',
+  ]);
+});
+
+test("effort is no longer reported as an inert Claude Code field", () => {
+  const content = `---
+effort: high
+---
+body`;
+  const { inertFields } = parseFrontmatter(content);
+
+  assert.deepEqual(inertFields, []);
+});
+
+test("an unrecognized effort value reaches thinking verbatim with no warning; level validation stays in the run", () => {
+  const content = `---
+effort: bogus
+---
+body`;
+  const { frontmatter, warnings } = parseFrontmatter(content);
+
+  assert.equal(frontmatter.thinking, "bogus");
+  assert.equal(warnings.length, 0);
+});

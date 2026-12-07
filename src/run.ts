@@ -5,7 +5,7 @@ import { toSubagentToolEvent, toStreamPhaseEvent } from "./progress.ts";
 import { toErrorMessage, WARN_PREFIX } from "./warn.ts";
 import { applyUsageEvent, emptyUsage, toRunUsage, type UsageAccumulator, type RunUsage } from "./usage.ts";
 import { missingRequestedTools, needsExtensionBinding } from "./extension-binding.ts";
-import { isValidMaxTurns, isValidModelRef } from "./overrides.ts";
+import { clampTimeoutMs, isPositiveFiniteNumber, isValidMaxTurns, isValidModelRef, MAX_TIMEOUT_MS } from "./overrides.ts";
 
 interface AgentRunResultBase {
   agent: string;
@@ -106,28 +106,24 @@ export function awaitAtMost<T>(
   });
 }
 
-export const DEFAULT_TIMEOUT_MS = 600_000; // 10 min.
-export const MAX_TIMEOUT_MS = 86_400_000; // 24h ceiling, enforced here for every layer (frontmatter/settings/param).
-
-/** Finite and strictly positive: the shape every timeout layer agrees on. */
-function isPositiveFiniteNumber(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value) && value > 0;
-}
+export { MAX_TIMEOUT_MS } from "./overrides.ts";
 
 /** Whether `value` passes through untouched: positive, finite, at most MAX_TIMEOUT_MS. */
 export function isValidTimeoutMs(value: unknown): value is number {
   return isPositiveFiniteNumber(value) && value <= MAX_TIMEOUT_MS;
 }
 
+/** The run's deadline: the `timeoutMs` value when it is valid, MAX_TIMEOUT_MS for every other
+    value — an agent without `timeoutMs` runs up to the 24h maximum. */
 export function resolveTimeoutMs(value: unknown): number {
-  if (value === undefined) return DEFAULT_TIMEOUT_MS;
+  if (value === undefined) return MAX_TIMEOUT_MS;
   if (!isPositiveFiniteNumber(value)) {
-    console.warn(`${WARN_PREFIX}invalid timeoutMs ${value}, falling back to default`);
-    return DEFAULT_TIMEOUT_MS;
+    console.warn(`${WARN_PREFIX}invalid timeoutMs ${value}, falling back to the package maximum of ${MAX_TIMEOUT_MS}ms`);
+    return MAX_TIMEOUT_MS;
   }
   if (value <= MAX_TIMEOUT_MS) return value;
   console.warn(`${WARN_PREFIX}timeoutMs ${value} exceeds the maximum of ${MAX_TIMEOUT_MS}ms, clamping`);
-  return MAX_TIMEOUT_MS;
+  return clampTimeoutMs(value);
 }
 
 // (MAX_TURNS_LIMIT/isValidMaxTurns live in src/overrides.ts, the single home
@@ -147,6 +143,16 @@ type CreateSessionOpts = Pick<
 >;
 
 export const CONTEXT_USAGE_THROTTLE_MS = 1000;
+
+/** The budget one run publishes for its injected subagent_budget tool: the limits it
+    applies, the instant its prompt started and the turns it has run so far. Created by
+    runSingleTask, written only by runAgentViaSdk, read only by the tool. */
+export interface RunBudgetState {
+  maxTurns?: number;
+  timeoutMs?: number;
+  promptStartedAt?: number;
+  turnCount: number;
+}
 
 export interface RunAgentViaSdkOptions {
   modelRuntime: NonNullable<CreateAgentSessionOptions["modelRuntime"]>;
@@ -202,6 +208,9 @@ export interface RunAgentViaSdkOptions {
   extensionBindTimeoutMs?: number;
   /** Overrides REQUESTED_TOOL_GRACE_MS. Test seam; production callers should leave this unset. */
   toolGraceMs?: number;
+  /** The state the child's subagent_budget tool reads. Absent means the run publishes
+   * no budget: the tool was not injected, or the caller has no tool to feed. */
+  budgetState?: RunBudgetState;
 }
 
 // bindExtensions reaches out to child processes/sockets (an MCP server
@@ -358,14 +367,16 @@ async function waitForRequestedTools(
 
 function subscribeTurnCounter(
   agentSession: CreateAgentSessionResult["session"],
-  maxTurns: number,
+  maxTurns: number | undefined,
+  budgetState: RunBudgetState | undefined,
   onLimit: () => void,
 ): void {
-  let turnCount = 0;
+  let turnCount = budgetState?.turnCount ?? 0;
   agentSession.subscribe((event) => {
     if (event.type !== "turn_start") return;
     turnCount += 1;
-    if (turnCount > maxTurns) onLimit();
+    if (budgetState) budgetState.turnCount = turnCount;
+    if (maxTurns !== undefined && turnCount > maxTurns) onLimit();
   });
 }
 
@@ -602,8 +613,13 @@ export function runAgentViaSdk(
         agentSession.subscribe(onSessionEvent);
 
         const maxTurns = resolveMaxTurns(agent.maxTurns);
-        if (maxTurns !== undefined) {
-          subscribeTurnCounter(agentSession, maxTurns, () => {
+        const timeoutMs = resolveTimeoutMs(agent.timeoutMs);
+        if (options.budgetState) {
+          options.budgetState.maxTurns = maxTurns;
+          options.budgetState.timeoutMs = timeoutMs;
+        }
+        if (maxTurns !== undefined || options.budgetState !== undefined) {
+          subscribeTurnCounter(agentSession, maxTurns, options.budgetState, () => {
             settleOnce(errorResult(ctx, `reached maxTurns limit of ${maxTurns}`));
             Promise.resolve(agentSession.abort()).catch(() => { /* ignore */ });
           });
@@ -617,7 +633,7 @@ export function runAgentViaSdk(
         // never actually prompt into.
         options.onSessionReady?.(agentSession);
 
-        const timeoutMs = resolveTimeoutMs(agent.timeoutMs);
+        if (options.budgetState) options.budgetState.promptStartedAt = now();
         await runWithTimeoutAndAbort(
           agentSession,
           task,

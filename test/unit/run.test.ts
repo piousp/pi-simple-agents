@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { runAgentViaSdk, runWithTimeoutAndAbort, awaitAtMost, clampThinkingLevel, resolveTimeoutMs, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, resolveMaxTurns, CONTEXT_USAGE_THROTTLE_MS } from "../../src/run.ts";
+import { runAgentViaSdk, runWithTimeoutAndAbort, awaitAtMost, clampThinkingLevel, resolveTimeoutMs, MAX_TIMEOUT_MS, resolveMaxTurns, CONTEXT_USAGE_THROTTLE_MS, type RunBudgetState } from "../../src/run.ts";
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import { MAX_TURNS_LIMIT } from "../../src/overrides.ts";
 import { applyOverrides, applyInvocationOverride, type AgentConfig } from "../../src/agents.ts";
@@ -173,41 +173,50 @@ test("clampThinkingLevel: invalid level returns undefined with warning", () => {
   assert.equal(result, undefined);
 });
 
-test("resolveTimeoutMs: undefined falls back to default", () => {
-  assert.equal(resolveTimeoutMs(undefined), DEFAULT_TIMEOUT_MS);
+test("resolveTimeoutMs: an agent without timeoutMs resolves to the package maximum, not a 10-minute default", () => {
+  assert.equal(resolveTimeoutMs(undefined), MAX_TIMEOUT_MS);
 });
 
 test("resolveTimeoutMs: finite positive number passes through", () => {
   assert.equal(resolveTimeoutMs(1000), 1000);
 });
 
-test("resolveTimeoutMs: 0 falls back to default with warning", (t) => {
+// 600_000 was the removed 10-minute default; the value it once held is now an
+// ordinary explicit timeout, taken as given.
+test("resolveTimeoutMs: an explicit 600000ms is taken as given, with no special case", (t) => {
   const warnSpy = t.mock.method(console, "warn", () => {});
-  assert.equal(resolveTimeoutMs(0), DEFAULT_TIMEOUT_MS);
+  assert.equal(resolveTimeoutMs(600_000), 600_000);
+  assert.equal(warnSpy.mock.callCount(), 0);
+});
+
+test("resolveTimeoutMs: 0 falls back to the package maximum with a warning naming the maximum", (t) => {
+  const warnSpy = t.mock.method(console, "warn", () => {});
+  assert.equal(resolveTimeoutMs(0), MAX_TIMEOUT_MS);
+  assert.equal(warnSpy.mock.callCount(), 1);
+  assert.match(warnSpy.mock.calls[0]!.arguments[0] as string, /package maximum of 86400000ms/);
+});
+
+test("resolveTimeoutMs: negative number falls back to the package maximum with warning", (t) => {
+  const warnSpy = t.mock.method(console, "warn", () => {});
+  assert.equal(resolveTimeoutMs(-5), MAX_TIMEOUT_MS);
   assert.equal(warnSpy.mock.callCount(), 1);
 });
 
-test("resolveTimeoutMs: negative number falls back to default with warning", (t) => {
+test("resolveTimeoutMs: NaN falls back to the package maximum with warning", (t) => {
   const warnSpy = t.mock.method(console, "warn", () => {});
-  assert.equal(resolveTimeoutMs(-5), DEFAULT_TIMEOUT_MS);
+  assert.equal(resolveTimeoutMs(NaN), MAX_TIMEOUT_MS);
   assert.equal(warnSpy.mock.callCount(), 1);
 });
 
-test("resolveTimeoutMs: NaN falls back to default with warning", (t) => {
+test("resolveTimeoutMs: Infinity falls back to the package maximum with warning", (t) => {
   const warnSpy = t.mock.method(console, "warn", () => {});
-  assert.equal(resolveTimeoutMs(NaN), DEFAULT_TIMEOUT_MS);
+  assert.equal(resolveTimeoutMs(Infinity), MAX_TIMEOUT_MS);
   assert.equal(warnSpy.mock.callCount(), 1);
 });
 
-test("resolveTimeoutMs: Infinity falls back to default with warning", (t) => {
+test("resolveTimeoutMs: string value falls back to the package maximum with warning", (t) => {
   const warnSpy = t.mock.method(console, "warn", () => {});
-  assert.equal(resolveTimeoutMs(Infinity), DEFAULT_TIMEOUT_MS);
-  assert.equal(warnSpy.mock.callCount(), 1);
-});
-
-test("resolveTimeoutMs: string value falls back to default with warning", (t) => {
-  const warnSpy = t.mock.method(console, "warn", () => {});
-  assert.equal(resolveTimeoutMs("600000"), DEFAULT_TIMEOUT_MS);
+  assert.equal(resolveTimeoutMs("600000"), MAX_TIMEOUT_MS);
   assert.equal(warnSpy.mock.callCount(), 1);
 });
 
@@ -241,9 +250,9 @@ test("resolveTimeoutMs: 86400000 passes through silently and 86400001 clamps to 
   assert.equal(warnSpy.mock.callCount(), 1);
 });
 
-test("resolveTimeoutMs: Infinity still falls back to default, not the ceiling", (t) => {
+test("resolveTimeoutMs: Infinity resolves to the ceiling, leaving no 10-minute default behind", (t) => {
   const warnSpy = t.mock.method(console, "warn", () => {});
-  assert.equal(resolveTimeoutMs(Infinity), DEFAULT_TIMEOUT_MS);
+  assert.equal(resolveTimeoutMs(Infinity), MAX_TIMEOUT_MS);
   assert.equal(warnSpy.mock.callCount(), 1);
 });
 
@@ -770,6 +779,7 @@ test("runAgentViaSdk: message_end assistant usage arrives as a live usage event 
       usage: {
         input: 7, output: 3, cacheRead: 0, cacheWrite: 0, cost: 0.005,
         isSubscription: false,
+        provider: "anthropic",
         context: { percent: 0.25, window: 200000 },
       },
     },
@@ -1485,6 +1495,36 @@ test("runAgentViaSdk: no timeoutMs configured still succeeds on a fast run (defa
   assert.equal(result.status, "success");
 });
 
+// The timer stays armed for an agent with no timeoutMs: its deadline is the
+// package maximum, so the old 10-minute mark is just a tick that changes
+// nothing, and 24h is where the run actually gives up.
+test("runAgentViaSdk: an agent without timeoutMs does not time out at the old 10-minute mark and does at the 24h maximum", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const fakeSession = new FakeAgentSession("ignored", { hangUntilAbort: true });
+  const createSession = async () => ({ session: fakeSession as any });
+
+  let settled = false;
+  const promise = runAgentViaSdk(
+    makeAgent(),
+    "find things",
+    { createSession, modelRuntime: {} as any, resourceLoader: {} as any, sessionManager: {} as any },
+  );
+  promise.then(() => { settled = true; });
+
+  await new Promise((resolve) => setImmediate(resolve));
+  t.mock.timers.tick(600_001);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(settled, false, "the run must still be waiting past the removed 10-minute default");
+  assert.equal(fakeSession.abortCalled, false);
+
+  t.mock.timers.tick(MAX_TIMEOUT_MS - 600_001);
+  const result = await promise;
+
+  assert.equal(result.status, "error");
+  assert.match((result as any).error, /timed out after 86400000ms/);
+  assert.equal(fakeSession.abortCalled, true);
+});
+
 test("runAgentViaSdk: when maxTurns is set and turn_start events exceed it, settles with maxTurns error, aborts, and disposes the session", async () => {
   let disposed = false;
   const fakeSession = new FakeAgentSession("ignored", {
@@ -1670,6 +1710,7 @@ test("runAgentViaSdk: accumulates usage from message_end assistant events across
   assert.deepEqual(result.usage, {
     input: 30, output: 13, cacheRead: 100, cacheWrite: 0, cost: 0.03,
     isSubscription: false,
+    provider: "anthropic",
     context: { percent: 0.25, window: 200000 },
   });
 });
@@ -2576,4 +2617,122 @@ test("runAgentViaSdk: a steer mid-run does not end it by itself (the model recei
   // Cleanup: unblock via abort (the same path a job cancel would take).
   (readySession as any).abort();
   await promise;
+});
+
+// --- The budget state a run publishes for the injected subagent_budget tool ---
+
+test("runAgentViaSdk: a run given a budgetState records the resolved maxTurns, timeoutMs and the prompt start instant", async () => {
+  const fakeSession = new FakeAgentSession("done");
+  const createSession = async () => ({ session: fakeSession as any });
+  const budgetState: RunBudgetState = { turnCount: 0 };
+
+  const result = await runAgentViaSdk(
+    makeAgent({ maxTurns: 5, timeoutMs: 60_000 }),
+    "find things",
+    {
+      createSession,
+      modelRuntime: {} as any,
+      resourceLoader: {} as any,
+      sessionManager: {} as any,
+      budgetState,
+    },
+  );
+
+  assert.equal(result.status, "success");
+  assert.equal(budgetState.maxTurns, 5);
+  assert.equal(budgetState.timeoutMs, 60_000);
+  assert.equal(typeof budgetState.promptStartedAt, "number");
+  assert.ok(budgetState.promptStartedAt! > 0);
+});
+
+test("runAgentViaSdk: with a budgetState and no maxTurns, turn_start events advance the turn count and the run completes", async () => {
+  const fakeSession = new FakeAgentSession("done", {
+    turnEvents: [{ type: "turn_start" }, { type: "turn_start" }],
+  });
+  const createSession = async () => ({ session: fakeSession as any });
+  const budgetState: RunBudgetState = { turnCount: 0 };
+
+  const result = await runAgentViaSdk(
+    makeAgent({ timeoutMs: 60_000 }),
+    "find things",
+    {
+      createSession,
+      modelRuntime: {} as any,
+      resourceLoader: {} as any,
+      sessionManager: {} as any,
+      budgetState,
+    },
+  );
+
+  assert.equal(result.status, "success");
+  assert.equal((result as any).finalText, "done");
+  assert.equal(budgetState.turnCount, 2);
+  assert.equal(budgetState.maxTurns, undefined);
+  assert.equal(fakeSession.abortCalled, false);
+});
+
+test("runAgentViaSdk: a budgetState does not change the maxTurns settle — the run still ends as 'reached maxTurns limit of 1' and aborts", async () => {
+  const fakeSession = new FakeAgentSession("ignored", {
+    turnEvents: [{ type: "turn_start" }, { type: "turn_start" }],
+  });
+  const createSession = async () => ({ session: fakeSession as any });
+  const budgetState: RunBudgetState = { turnCount: 0 };
+
+  const result = await runAgentViaSdk(
+    makeAgent({ maxTurns: 1 }),
+    "find things",
+    {
+      createSession,
+      modelRuntime: {} as any,
+      resourceLoader: {} as any,
+      sessionManager: {} as any,
+      budgetState,
+    },
+  );
+
+  assert.equal(result.status, "error");
+  assert.equal((result as any).error, "reached maxTurns limit of 1");
+  assert.equal(fakeSession.abortCalled, true);
+  assert.equal(budgetState.turnCount, 2);
+});
+
+test("runAgentViaSdk: the turn counter is subscribed only for maxTurns or a budgetState (one subscription, as before, when the run has neither)", async () => {
+  const baselineSession = new FakeAgentSession("done", {
+    turnEvents: [{ type: "turn_start" }, { type: "turn_start" }, { type: "turn_start" }],
+  });
+  const baselineResult = await runAgentViaSdk(
+    makeAgent(),
+    "find things",
+    {
+      createSession: async () => ({ session: baselineSession as any }),
+      modelRuntime: {} as any,
+      resourceLoader: {} as any,
+      sessionManager: {} as any,
+    },
+  );
+
+  assert.equal(baselineResult.status, "success");
+  // The unconditional usage accumulator is the only subscriber: the fake
+  // counted exactly one before this change and must keep counting one.
+  assert.equal(baselineSession.subscribeCallCount, 1);
+
+  const budgetSession = new FakeAgentSession("done", {
+    turnEvents: [{ type: "turn_start" }, { type: "turn_start" }, { type: "turn_start" }],
+  });
+  const budgetState: RunBudgetState = { turnCount: 0 };
+  const budgetResult = await runAgentViaSdk(
+    makeAgent(),
+    "find things",
+    {
+      createSession: async () => ({ session: budgetSession as any }),
+      modelRuntime: {} as any,
+      resourceLoader: {} as any,
+      sessionManager: {} as any,
+      budgetState,
+    },
+  );
+
+  assert.equal(budgetResult.status, "success");
+  assert.equal(budgetSession.subscribeCallCount, 2);
+  assert.equal(budgetState.turnCount, 3);
 });

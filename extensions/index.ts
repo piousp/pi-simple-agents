@@ -2,7 +2,7 @@ import os from "node:os";
 import path from "node:path";
 import { readdirSync, readFileSync } from "node:fs";
 import { Type } from "typebox";
-import type { ExtensionAPI, ExtensionUIContext, ModelRegistry } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionUIContext, ModelRegistry, UsageRecord } from "@earendil-works/pi-coding-agent";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { createAgentRegistry, type AgentRegistryPaths } from "../src/agent-registry.ts";
 import { MAX_TIMEOUT_MS, type RunAgentViaSdkOptions } from "../src/run.ts";
@@ -16,7 +16,8 @@ import { buildSubagentToolResult, buildSubagentAckResult, buildJobCompletionMess
 import { createJobRegistry, createSettleBarrier, isActive, type JobSnapshot, type SettledJob, type JobTask } from "../src/background-jobs.ts";
 import { createJobWidget } from "../src/job-widget.ts";
 import { buildJobListText, buildJobStatusText, buildSubagentSessionText, buildSubagentStatusText, buildHelpText, parseSubagentsCommand, describeCancelResult, describeInjectResult, describeClearResult, jobNotFoundText, NO_JOBS_TEXT, resolveAutoTarget, resolveActiveTarget, ambiguousJobsText, buildRelaunchCandidatesText, buildRelaunchResultText, resolveRelaunchTarget, relaunchNotFoundText, notContinuableText, consumedOrphanText, noTaskText, agentNameNotOnDiskText, isConsumedOrphan, outOfRangeRelaunchFields, NO_RETRYABLE_RUNS_TEXT, NO_CONTINUABLE_RUNS_TEXT, type SubagentStatusAccumulator, type RelaunchKind } from "../src/job-view.ts";
-import { addUsageToTotals, buildSubagentSessionReport, buildRelaunchCandidates, type ReconcileFs, type SessionEntry, type SubagentRelaunchCandidate } from "../src/session-reconcile.ts";
+import { toAggregatedUsage, type RunUsage } from "../src/usage.ts";
+import { addUsageToTotals, buildSubagentSessionReport, buildRelaunchCandidates, SUBAGENT_USAGE_KIND, type ReconcileFs, type SessionEntry, type SubagentRelaunchCandidate } from "../src/session-reconcile.ts";
 import { childSessionDir, expectedChildSessionFile, runIdDirName } from "../src/subagent-session.ts";
 import { processJobTree, type JobTreeHub } from "../src/job-tree.ts";
 import type { AgentConfig } from "../src/agents.ts";
@@ -24,7 +25,7 @@ import { createPeekManager } from "../src/peek-window.ts";
 import { createFileSessionHistory, resolveSessionHistoryFile, type SessionHistory } from "../src/session-history.ts";
 import { PLAIN_THEME, type ProgressTheme } from "../src/progress.ts";
 import { buildSubagentToolDescription, SUBAGENT_JOB_DESCRIPTION } from "../src/tool-description.ts";
-import { toErrorMessage } from "../src/warn.ts";
+import { toErrorMessage, WARN_PREFIX } from "../src/warn.ts";
 
 // Footer status-line key for the running subagent-spend total, set through
 // ctx.ui.setStatus (namespaced like the jobs widget key, src/job-widget.ts).
@@ -201,6 +202,19 @@ function validateJobParams(raw: unknown): ValidationResult<{ action: JobAction; 
 export function deliverJobResult(pi: Pick<ExtensionAPI, "sendMessage">, job: SettledJob): void {
   const { message, options } = buildJobCompletionMessage(job);
   pi.sendMessage(message, options);
+}
+
+// The record one settled job contributes to its session's usage ledger. A
+// `usage` entry requires a provider and a model string, which only a run that
+// got an assistant reply can attest, so an unattested or zero-spend settle
+// records nothing. The registry fires onSettled once per settle: one record
+// per job.
+function settledUsageRecord(usage: RunUsage | undefined, agent: string): UsageRecord | undefined {
+  const aggregated = toAggregatedUsage(usage);
+  if (aggregated === undefined || usage === undefined) return undefined;
+  if (usage.provider === undefined || usage.model === undefined) return undefined;
+  if (aggregated.totalTokens === 0 && aggregated.cost.total === 0) return undefined;
+  return { kind: SUBAGENT_USAGE_KIND, provider: usage.provider, model: usage.model, usage: aggregated, note: agent };
 }
 
 // The job registry's onQuestion hook, sibling of deliverJobResult above and
@@ -456,6 +470,16 @@ export default async function (
       statusAcc.runs += 1;
       const usage = "result" in job.state ? job.state.result.usage : undefined;
       addUsageToTotals(statusAcc, usage);
+      const usageRecord = settledUsageRecord(usage, job.task.agent);
+      if (usageRecord !== undefined) {
+        // A failed session write must not cost this settle its status line and
+        // its child-branch cleanup (the registry only catches what escapes).
+        try {
+          pi.appendUsage(usageRecord);
+        } catch (error) {
+          console.warn(`${WARN_PREFIX}failed to record a subagent's usage in this session: ${toErrorMessage(error)}`);
+        }
+      }
       uiRef?.ui?.setStatus(STATUS_KEY, buildSubagentStatusText(statusAcc));
       // The branch belongs to this job: its child session is done once the job
       // settles, and a child run that never bound extensions emits no

@@ -39,14 +39,22 @@ import { createAgentRegistry } from "../src/agent-registry.ts";
   `invocationOverrideOf`, `applyInvocationOverride`/`applyOverrides` (moved verbatim), the settings
   field whitelists (`SETTINGS_EXCLUDED_FIELDS`/`SETTINGS_OVERRIDABLE_FIELDS`),
   `validateAgentOverridesEntry`, and the shared field guards (`isValidModelRef`, `isValidMaxTurns`,
-  `MAX_TURNS_LIMIT` — moved here so `run.ts`/`frontmatter.ts`/`validate.ts` all import one module
+  `MAX_TURNS_LIMIT`, and now `MAX_TIMEOUT_MS` plus `isPositiveFiniteNumber` — moved here so
+  `run.ts`/`frontmatter.ts`/`validate.ts` all import one module
   and the runtime import graph stays acyclic). `validate.ts`/`agents.ts` re-export the moved symbols
   so existing import sites stay valid. `applyOverrides` also stamps `AgentConfig.settingsFields` —
   the names of the fields a settings entry carried — which `src/render-call.ts` renders as
-  provenance.
+  provenance. `configuredBudget(agent)` lives here too: the single rule for "which limits the agent
+  really defines", read by `resolveChildTools` (tool injection) and `task-runner` (the injected
+  prompt line).
 - `src/run.ts` — `runAgentViaSdk` keeps its `new Promise` + async-IIFE shape on purpose: `settleOnce`
   must be externally callable by timeout/maxTurns/abort listeners. The two abort checks are
   phase-distinct (pre-bind, post-prompt) and live apart deliberately.
+- `src/budget.ts` — the injected `subagent_budget` tool: `createSubagentBudgetTool(state, now)`
+  renders the two-line report from a `RunBudgetState` (turns used against `maxTurns`, elapsed and
+  remaining against `maxTurns`/`timeoutMs`). The state is created by `runSingleTask`, written only
+  by `runAgentViaSdk` and read only by the tool; see
+  [Budget awareness](#budget-awareness-subagent_budget) below.
 - `src/job-tree.ts` — the process-wide job tree behind the nested listings: `createJobTreeHub`
   (one id counter for the whole process, the per-session `jobId → child dir` notes, the lists child
   sessions publish, one subscriber set for repaints), `processJobTree()` (the hub kept on
@@ -517,7 +525,10 @@ Session disposal is guaranteed in a `finally` block regardless of success or err
 
 `usage` (`RunUsage`, see [src/usage.ts](#srcusagets)) is attached in the single `settleOnce`
 chokepoint, so it's present on every settlement path — success, error, timeout, maxTurns, and
-abort — not just success. It reflects only the tokens/cost accumulated *during this run*, via a
+abort — not just success. It also carries the last assistant message's `provider` and `model` when
+there was one (attestation, not usage): the extension's `pi.appendUsage` call needs both, and
+`toRunUsage` only adds the keys that exist. A run that never got an assistant reply leaves them
+absent, which is what makes its usage unrecordable rather than misattributed. It reflects only the tokens/cost accumulated *during this run*, via a
 plain `agentSession.subscribe` listener registered unconditionally alongside the tool-event and
 turn-counter subscriptions (not via the SDK's `AgentSession.getSessionStats()`, which would
 include the caller's forked history for `defaultContext: "forked"` agents). `getContextUsage()` is
@@ -549,16 +560,18 @@ readable. No behavior change; not part of the public API.
 
 `runAgentViaSdk` enforces `agent.maxTurns` (resolved once at the top of the function via
 `resolveMaxTurns`, see [resolveMaxTurns](#resolvemaxturns) above) by attaching a small
-`subscribeTurnCounter(session, maxTurns, onLimit)` helper alongside the existing
+`subscribeTurnCounter(session, maxTurns, budgetState, onLimit)` helper alongside the existing
 `subscribeToolEvents` helper. The two helpers are deliberately separate: each subscribes to the
 session's event stream for one purpose only, matching the single-responsibility shape of
-`subscribeToolEvents`. `subscribeTurnCounter` keeps a closure-local `turnCount` and listens for
+`subscribeToolEvents`. `subscribeTurnCounter` keeps a closure-local `turnCount` (seeded from
+`budgetState.turnCount`, 0 for a fresh run) and listens for
 `turn_start` events on the session's subscription — one `turn_start` per model response (a turn
 is "one model response + its batch of tool calls", per Claude Code's `maxTurns` semantics), so
 counting `turn_start` matches the spec exactly and stays correct under parallel tool batching
 (counting `tool_execution_start` would be off by N when the model emits multiple tool calls in one
-turn). When `turnCount > maxTurns`, the helper fires `onLimit`; `runAgentViaSdk` then
-settle-then-aborts:
+turn). Each start is mirrored into `budgetState.turnCount` for the injected `subagent_budget` tool.
+When `maxTurns` is defined and `turnCount > maxTurns`, the helper fires `onLimit`; `runAgentViaSdk`
+then settle-then-aborts:
 
 ```typescript
 settleOnce(errorResult(ctx, `reached maxTurns limit of ${maxTurns}`));
@@ -568,9 +581,10 @@ Promise.resolve(agentSession.abort()).catch(() => { /* ignore */ });
 This mirrors the existing `onTimeout` callback's settle-then-abort sequence inside
 `runWithTimeoutAndAbort` exactly — same `settleOnce` first, then the same `agentSession.abort()`
 fire-and-forget — so the three termination paths (timeout, maxTurns, signal-abort) compose via
-the same `settleOnce` dedupe: whichever path fires first wins, and the others become no-ops. The
-`resolveMaxTurns` return of `undefined` short-circuits the entire subscriber, so a run without a
-cap adds zero overhead (no extra `subscribe` call).
+the same `settleOnce` dedupe: whichever path fires first wins, and the others become no-ops. A
+missing `maxTurns` no longer short-circuits the subscriber when the run publishes a budget: the
+counter still runs to feed `subagent_budget`, and only a run with neither a cap nor a budget state
+skips the extra `subscribe` call entirely.
 
 Because the abort listener registered by `runWithTimeoutAndAbort` unblocks
 `agentSession.prompt()` via `agentSession.abort()` but does not itself settle the run, a second
@@ -579,6 +593,12 @@ mirrors the pre-prompt abort check (which settles the run before the prompt is e
 guarantees that a signal aborted mid-prompt settles as the same `"run was aborted"` error rather
 than falling through to the success block. The `settleOnce` guard keeps this safe against races
 with the timeout or maxTurns paths — an already-settled run is a no-op.
+
+The contract of the two writes above is worth stating once: `maxTurns`, `timeoutMs` and
+`promptStartedAt` are written in `runAgentViaSdk` — the two limits at the point they are resolved,
+`promptStartedAt` immediately before `runWithTimeoutAndAbort`, so the tool's clock is the same
+anchor the timeout timer uses and not the earlier `startedAt` (which includes session creation and
+the loader). `turnCount` is the only field updated per turn.
 
 ### bindExtensionsIfNeeded / shutdownExtensionsIfBound
 
@@ -692,23 +712,25 @@ runs on every bind, not just the ones this package intentionally triggers.
 ## resolveTimeoutMs
 
 ```typescript
-const DEFAULT_TIMEOUT_MS = 600_000; // 10 min
-const MAX_TIMEOUT_MS = 86_400_000;  // 24h ceiling
+const MAX_TIMEOUT_MS = 86_400_000; // 24h ceiling, lives in src/overrides.ts (re-exported by run.ts)
 
 function resolveTimeoutMs(value: unknown): number;
 ```
 
 Pure use-site validation of the `timeoutMs` value on an `AgentConfig` (frontmatter, settings
 `agentOverrides`, or invocation override — all three flow through the same `AgentConfig.timeoutMs`
-field by the time this runs). `undefined` → `DEFAULT_TIMEOUT_MS`. A finite number `> 0` and
-`<= MAX_TIMEOUT_MS` → returned unchanged. A finite number `> 0` but exceeding `MAX_TIMEOUT_MS`
-→ **clamped** to `MAX_TIMEOUT_MS` with a `console.warn` (not dropped to the default — the caller's
+field by the time this runs). `undefined` → `MAX_TIMEOUT_MS`: an agent that configures no timeout
+runs to the package maximum (24 h), so the timer is still armed and the deadline is still bounded.
+A finite number `> 0` and `<= MAX_TIMEOUT_MS` → returned unchanged. A finite number `> 0` but
+exceeding `MAX_TIMEOUT_MS` → **clamped** to `MAX_TIMEOUT_MS` with a `console.warn` (the caller's
 intent to run long is honored up to the ceiling). Anything else (non-number, `<= 0`, `NaN`,
-`Infinity`) → `console.warn` naming the invalid value, then `DEFAULT_TIMEOUT_MS`. `MAX_TIMEOUT_MS`
+`Infinity`) → `console.warn` naming the invalid value, then `MAX_TIMEOUT_MS`. `MAX_TIMEOUT_MS`
 is enforced here and by `isValidTimeoutMs` (the relaunch-time predicate documented below), which
-share `isPositiveFiniteNumber` so the shape rule has one definition; every layer that can set
-`timeoutMs` (frontmatter, settings, invocation)
-inherits the same 24-hour ceiling for free.
+share `isPositiveFiniteNumber` (both live in `src/overrides.ts`) so the shape rule has one
+definition; every layer that can set `timeoutMs` (frontmatter, settings, invocation)
+inherits the same 24-hour ceiling for free. `DEFAULT_TIMEOUT_MS` is gone: the old 10-minute
+fallback no longer exists, and `undefined`, an invalid value and a zero-spend settle all resolve
+to the maximum instead.
 
 ## isValidTimeoutMs
 
@@ -1875,6 +1897,50 @@ history. There is no `invalidate` in `MessageRenderOptions`, so the color follow
 next repaint of the transcript, not at the instant of the answer; the `builtFor` guard keeps every
 paint in between from rebuilding the box.
 
+### Budget awareness (`subagent_budget`)
+
+A run whose effective agent defines `maxTurns` and/or `timeoutMs` publishes a budget to its child
+session. Four pieces:
+
+1. `configuredBudget` (`src/overrides.ts`) — the single rule for "which limits are configured": a
+   valid `maxTurns`, a positive finite `timeoutMs` clamped to `MAX_TIMEOUT_MS`, or `undefined` when
+   neither. `resolveChildTools` uses it to decide injection; `runSingleTask` uses it for the prompt
+   line, so the two cannot disagree about whether there is a budget or which fields it names.
+2. `RunBudgetState` (`src/run.ts`) — one object per run: created by `runSingleTask`
+   (`{ turnCount: 0 }`), written only by `runAgentViaSdk`, read only by the tool. `maxTurns` and
+   `timeoutMs` are the resolved values (a run always has a resolved timeout: the 24-hour maximum
+   when nothing was configured), `promptStartedAt` is stamped immediately before
+   `runWithTimeoutAndAbort`, and `turnCount` is mirrored from `subscribeTurnCounter` on every
+   `turn_start`.
+3. `src/budget.ts` — `createSubagentBudgetTool(state, now = Date.now)` returns a no-parameter
+   `ToolDefinition` that renders two lines: `Turns: <used> of <max> used (<left> remaining)` (or
+   `Turns: <used> used (no limit)`) and `Time: <elapsed> of <timeout> ms elapsed (<left> remaining)`
+   (or `Time: not started` before the prompt). Both remainders clamp at zero; `now` is a test
+   seam. It is not registered unconditionally: the tool only exists in a run that has a budget.
+4. The prompt line (`budgetPromptLine` in `src/loader-config.ts`) — appended when, and only when,
+   the tool is injected, so the model knows the budget exists without depending on the agent's own
+   system prompt, and it survives `systemPromptMode: "replace"`.
+
+Injection goes through the established child-tool seam: `resolveChildTools` returns the
+child's `budget` (the limits it may report, or `undefined` when the name is denied),
+`runSingleTask` builds the tool into `customTools` and the name rides
+`extraToolNames`; `disallowedTools: subagent_budget` withholds it
+(`budget = denied(...) ? undefined : configuredBudget(agent)`). Unlike `subagent_job`, no `excludeTools`
+entry is needed: the tool is never registered unconditionally, so not injecting it is the
+withholding. `SUBAGENT_BUDGET_TOOL_NAME` is also in `PACKAGE_TOOL_NAMES`, so a `tools:` list that
+names it never trips the fail-loud requested-tools check.
+
+Three details that are deliberate, not incidental:
+
+- The tool's clock and the run's timeout share one anchor: `promptStartedAt` is written immediately
+  before `runWithTimeoutAndAbort`, so the reported remainder matches the timer that will actually
+  abort the run, not the earlier `startedAt` that includes session creation and the loader.
+- The tool reports the *resolved* deadline while the prompt line names the *configured* limits. An
+  agent that defines only `maxTurns` therefore sees a turn limit in both places, and `Time:` in the
+  tool against the 24-hour maximum its run is bounded by.
+- The clock starts once per run: a retry or continue builds a new `runSingleTask` and a new
+  `RunBudgetState`, so the continuation's turn count and timeout window start from zero.
+
 ## Extension wiring (background jobs)
 
 `extensions/index.ts`'s default export wires all five modules above into the two registered tools,
@@ -2047,6 +2113,7 @@ function buildLoaderOptions(
   agent: AgentConfig,
   cwd: string,
   homeDir: string,
+  budget?: ConfiguredBudget,
 ): LoaderOptionsResult;
 
 interface LoaderOptionsResult {
@@ -2070,6 +2137,11 @@ unchanged) and extended with two new overrides:
   that hits it (not once per process).
 - `agent.skills !== undefined && agent.inheritSkills === false` is contradictory config: it
   produces a warning in `result.warnings` and no `skillsOverride` is attached.
+- `appendSystemPromptOverride` composes the agent's own append text (`systemPromptMode: "append"`)
+  and, when a `budget` is passed, one extra line naming the configured limits and
+  `subagent_budget` (see [Budget awareness](#budget-awareness-subagent_budget) below). The line is
+  appended even under `systemPromptMode: "replace"`, which only swaps the *base* prompt. With
+  neither an append text nor a budget the property stays `undefined`, as before.
 
 The returned `options` also always include `extensionFactories: BUILTIN_EXTENSION_FACTORIES`:
 pi's built-in `codemode`, `tool-search` and `mcp` extensions, built with the SDK's public
@@ -2176,6 +2248,7 @@ interface UsageAccumulator {
   readonly cacheWrite: number;
   readonly cost: number;
   readonly provider: string | undefined;
+  readonly model: string | undefined;
 }
 
 interface RunUsage {
@@ -2186,6 +2259,8 @@ interface RunUsage {
   readonly cost: number;
   readonly isSubscription: boolean;
   readonly context: { readonly percent: number | null; readonly window: number } | undefined;
+  readonly provider?: string;
+  readonly model?: string;
 }
 
 function emptyUsage(): UsageAccumulator;
@@ -2214,13 +2289,30 @@ Pure functions backing the per-subagent-run consumption footer (tokens, cache, c
 - `applyUsageEvent` is a fold over `AgentSessionEvent`s, mirroring `applyToolEvent`
   (`src/progress.ts`)'s shape: only `message_end` carries a message's *final* usage.
   `message_start`/`turn_end` re-emit the same message and are ignored to avoid double-counting.
-  Both `assistant` and `toolResult` messages contribute; the accumulator's `provider` tracks the
-  last assistant message seen (used later for the subscription-cost tag).
+  Both `assistant` and `toolResult` messages contribute; the accumulator's `provider` and `model`
+  track the last assistant message seen (the attestation the extension records with
+  `pi.appendUsage`, used later for the subscription-cost tag). Only an assistant message sets or
+  replaces them; a folded usage entry never does.
+- `entry_appended` with `entry.type === "usage"` also folds into the accumulator: those entries are
+  what a nested child writes into its parent's session when it records its own subagent spend, so
+  folding them makes an intermediate run's total include its descendants. The fold adds tokens and
+  `cost.total` only; `kind` is deliberately not filtered (a `cache_warm` entry is spend too, and the
+  child session file counts it the same way). Assistant messages never arrive as `entry_appended`,
+  so there is no overlapping path to dedupe.
+- `compaction_end` with a `result.usage` folds the same way: a compaction entry is persisted without
+  the `entry_appended` event, so without this branch a child's summary-generation spend would be
+  missing from the parent's record while `/subagents session` still counted it from the child file.
 - `toRunUsage` maps the accumulator plus the session's `ContextUsage` (read via
   `AgentSession.getContextUsage()`, see [AgentRunResult](#agentrunresult)) into the immutable
   `RunUsage` snapshot attached to `AgentRunResult`. The subscription predicate
   (`ModelRuntime.isUsingSubscription`) is injected as a plain function and is only invoked when a
-  provider was actually captured — a run with zero assistant messages never calls it.
+  provider was actually captured — a run with zero assistant messages never calls it. `provider`
+  and `model` are copied only when present, so the absent case stays absent rather than `undefined`.
+- The extension's `settledUsageRecord` (`extensions/index.ts`) turns that snapshot into the
+  `UsageRecord` it hands to `pi.appendUsage` (`kind: "subagent"`, `note` = the agent's name), and
+  returns `undefined` when the run has no attestation or spent nothing. Because those entries now
+  live in the parent session, `src/session-reconcile.ts` skips `kind: "subagent"` entries when it
+  builds MAIN's totals — that spend is already counted from the child files the report walks.
 - `formatTokens` is a local reimplementation of pi's own footer-formatting helper. It isn't
   importable: it lives in an internal, non-exported path of `@earendil-works/pi-coding-agent`
   (`dist/modes/interactive/components/footer.js`).

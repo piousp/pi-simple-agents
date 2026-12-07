@@ -11,8 +11,9 @@ export interface MessageUsage {
   cost: { total: number };
 }
 
-// Fold state over a run's message events. `provider` is the last assistant
-// message's provider seen; undefined if the run never got an assistant reply.
+// Fold state over a run's message events. `provider` and `model` are the
+// attestation of the last assistant message seen; both undefined if the run
+// never got an assistant reply.
 export interface UsageAccumulator {
   readonly input: number;
   readonly output: number;
@@ -20,6 +21,7 @@ export interface UsageAccumulator {
   readonly cacheWrite: number;
   readonly cost: number;
   readonly provider: string | undefined;
+  readonly model: string | undefined;
 }
 
 // Immutable snapshot of one run's consumption. `context` is grouped so that
@@ -33,6 +35,8 @@ export interface RunUsage {
   readonly cost: number;
   readonly isSubscription: boolean;
   readonly context: { readonly percent: number | null; readonly window: number } | undefined;
+  readonly provider?: string;
+  readonly model?: string;
 }
 
 // Structural shape of the SDK's `Usage` type (@earendil-works/pi-ai), used
@@ -85,25 +89,41 @@ export function toAggregatedUsage(usage: RunUsage | undefined): AggregatedUsage 
 }
 
 export function emptyUsage(): UsageAccumulator {
-  return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, provider: undefined };
+  return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, provider: undefined, model: undefined };
 }
 
-function addUsage(acc: UsageAccumulator, usage: MessageUsage, provider: string | undefined): UsageAccumulator {
+interface Attestation {
+  readonly provider: string | undefined;
+  readonly model: string | undefined;
+}
+
+function addUsage(acc: UsageAccumulator, usage: MessageUsage, attestation: Attestation | undefined): UsageAccumulator {
   return {
     ...addTokenCounts(acc, usage),
     cost: acc.cost + usage.cost.total,
-    provider: provider ?? acc.provider,
+    provider: attestation?.provider ?? acc.provider,
+    model: attestation?.model ?? acc.model,
   };
 }
 
 // Only `message_end` carries the message's final usage; `message_start` and
 // `turn_end` re-emit the same message (start with a partial/duplicate, end
-// with the same final one) and would double-count if included.
+// with the same final one) and would double-count if included. Two other
+// events carry spend that the run's messages do not: a child session's own
+// subagent usage arrives as an appended `usage` entry, and its compaction
+// spend arrives on `compaction_end` (a compaction entry is persisted without
+// the `entry_appended` event). Neither attests a provider/model.
 export function applyUsageEvent(acc: UsageAccumulator, event: AgentSessionEvent): UsageAccumulator {
+  if (event.type === "entry_appended") {
+    return event.entry.type === "usage" ? addUsage(acc, event.entry.usage, undefined) : acc;
+  }
+  if (event.type === "compaction_end") {
+    return event.result?.usage !== undefined ? addUsage(acc, event.result.usage, undefined) : acc;
+  }
   if (event.type !== "message_end") return acc;
   const message = event.message;
   if (message.role === "assistant") {
-    return addUsage(acc, message.usage, message.provider);
+    return addUsage(acc, message.usage, { provider: message.provider, model: message.model });
   }
   if (message.role === "toolResult" && message.usage) {
     return addUsage(acc, message.usage, undefined);
@@ -124,6 +144,8 @@ export function toRunUsage(
     cost: acc.cost,
     isSubscription: acc.provider !== undefined ? isUsingSubscription(acc.provider) : false,
     context: context ? { percent: context.percent, window: context.contextWindow } : undefined,
+    ...(acc.provider !== undefined ? { provider: acc.provider } : {}),
+    ...(acc.model !== undefined ? { model: acc.model } : {}),
   };
 }
 

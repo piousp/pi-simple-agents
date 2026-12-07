@@ -15,6 +15,7 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { childSessionDir, createSubagentSessionManager } from "../../src/subagent-session.ts";
 import { runSingleTask } from "../../src/task-runner.ts";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import type { CallbackChannel } from "../../src/background-jobs.ts";
 import type { AgentConfig } from "../../src/agents.ts";
 
 function makeTmpDir(): string {
@@ -461,4 +462,110 @@ test("runSingleTask: an invalid seed file degrades to an in-memory session with 
     fs.rmSync(callerCwd, { recursive: true, force: true });
     fs.rmSync(runCwd, { recursive: true, force: true });
   }
+});
+
+// --- runSingleTask: the injected subagent_budget tool ---
+
+// A child session stub whose registered toolset answers the fail-loud check for
+// the names the agent asks for, so a run that lists `tools:` still reaches the
+// prompt and createSession's options can be read.
+function fakeBudgetRunSession(toolNames: readonly string[]): unknown {
+  return {
+    getAllTools: () => toolNames.map((name) => ({
+      name,
+      sourceInfo: { path: `builtin:${name}`, origin: "top-level", source: "builtin" },
+    })),
+    bindExtensions: async () => {},
+    extensionRunner: { hasHandlers: () => false, emit: async () => {} },
+    subscribe: () => () => {},
+    prompt: async () => {},
+    getLastAssistantText: () => "done",
+    getContextUsage: () => undefined,
+    dispose: () => {},
+    abort: () => {},
+  };
+}
+
+interface CapturedSessionOptions {
+  tools?: string[];
+  customTools?: Array<{ name: string }>;
+}
+
+async function runCapturingSessionOptions(
+  agent: AgentConfig,
+  params: { agent: string; task: string; maxTurns?: number },
+  runId: string,
+  callbackChannel?: CallbackChannel,
+): Promise<CapturedSessionOptions> {
+  const callerCwd = makeTmpDir();
+  const runCwd = makeTmpDir();
+  try {
+    const caller = persistedSessionOf(callerCwd, path.join(callerCwd, "sessions"));
+    let captured: CapturedSessionOptions | undefined;
+    const createSession = async (options: CapturedSessionOptions) => {
+      captured = options;
+      return { session: fakeBudgetRunSession(["read"]) as never };
+    };
+
+    const result = await runSingleTask(
+      params,
+      agent,
+      undefined,
+      {
+        cwd: runCwd,
+        signal: undefined,
+        modelRuntime: modelRuntimeStub,
+        callerSessionFile: caller.getSessionFile()!,
+        runId,
+        callbackChannel,
+        createSession: createSession as never,
+        homeDir: callerCwd,
+      },
+    );
+
+    assert.equal(result.status, "success");
+    assert.ok(captured, "createSession must have been called");
+    return captured;
+  } finally {
+    fs.rmSync(callerCwd, { recursive: true, force: true });
+    fs.rmSync(runCwd, { recursive: true, force: true });
+  }
+}
+
+test("runSingleTask: an agent that defines maxTurns gets the budget tool injected and enabled for the child session", async () => {
+  const captured = await runCapturingSessionOptions(
+    makeAgent({ maxTurns: 5, tools: ["read"] }),
+    { agent: "scout", task: "x" },
+    "budget-call-a-1",
+  );
+
+  assert.ok(captured.customTools?.some((tool) => tool.name === "subagent_budget"));
+  assert.ok(captured.tools?.includes("subagent_budget"));
+  assert.ok(captured.tools?.includes("read"));
+});
+
+test("runSingleTask: an agent with no limits gets no budget tool, and the callback tool still arrives", async () => {
+  const channel = { ask: () => ({ ok: false, reason: "already-open" }) } as unknown as CallbackChannel;
+
+  const captured = await runCapturingSessionOptions(
+    makeAgent({ tools: ["read"] }),
+    { agent: "scout", task: "x" },
+    "budget-call-b-1",
+    channel,
+  );
+
+  const names = (captured.customTools ?? []).map((tool) => tool.name);
+  assert.deepEqual(names, ["subagent_callback"]);
+  assert.equal(captured.tools?.includes("subagent_budget"), false);
+});
+
+test("runSingleTask: a per-call maxTurns override injects the budget tool on an agent that defines no limits", async () => {
+  const captured = await runCapturingSessionOptions(
+    makeAgent({ tools: ["read"] }),
+    { agent: "scout", task: "x", maxTurns: 3 },
+    "budget-call-c-1",
+  );
+
+  assert.ok(captured.customTools?.some((tool) => tool.name === "subagent_budget"));
+  assert.ok(captured.tools?.includes("subagent_budget"));
 });

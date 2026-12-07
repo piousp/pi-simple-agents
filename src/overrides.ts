@@ -4,6 +4,24 @@ import { WARN_PREFIX } from "./warn.ts";
 
 export const MAX_TURNS_LIMIT = 100;
 
+/** The one ceiling every timeout layer shares, and the deadline an agent without `timeoutMs` runs to. */
+export const MAX_TIMEOUT_MS = 86_400_000;
+
+/** Clamps a positive timeout to the ceiling, for every site that resolves one. */
+export function clampTimeoutMs(value: number): number {
+  return Math.min(value, MAX_TIMEOUT_MS);
+}
+
+/** Finite and strictly positive: the shape every timeout layer agrees on. */
+export function isPositiveFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
+
+export interface ConfiguredBudget {
+  readonly maxTurns?: number;
+  readonly timeoutMs?: number;
+}
+
 // Shared predicate: the same valid-set check (positive integer up to the limit)
 // that resolveMaxTurns (run.ts) and normalizeMaxTurns (frontmatter.ts) use with
 // different warn sinks. Living in one place keeps the chokepoints' "what counts
@@ -19,6 +37,16 @@ export function isValidMaxTurns(value: unknown): value is number {
     && value >= 1
     && value <= MAX_TURNS_LIMIT
   );
+}
+
+/** The limits the agent really defines and the run will apply: a valid maxTurns and a
+    positive, finite timeoutMs clamped to the ceiling. undefined when it defines neither. */
+export function configuredBudget(agent: { maxTurns?: number; timeoutMs?: number }): ConfiguredBudget | undefined {
+  const budget: { maxTurns?: number; timeoutMs?: number } = {};
+  if (isValidMaxTurns(agent.maxTurns)) budget.maxTurns = agent.maxTurns;
+  if (isPositiveFiniteNumber(agent.timeoutMs)) budget.timeoutMs = clampTimeoutMs(agent.timeoutMs);
+  if (budget.maxTurns === undefined && budget.timeoutMs === undefined) return undefined;
+  return budget;
 }
 
 // Single form guard for a "provider/modelId" model reference (Q1: the one rule

@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.9.0
+
+- Breaking: the package now requires pi 1.8.0 or later. Each settled job records its usage with `pi.appendUsage`, called directly, so a host older than 1.8.0 fails on the first settle rather than only missing the feature; `DEFAULT_TIMEOUT_MS` is also gone from the public exports.
+- New: subagent spend reaches pi's own footer, its session statistics and `/session`. Every settled job writes a `usage` entry of kind `subagent`, with the agent's name as its note, and a run whose subagents launched their own records the whole tree, a child's compaction spend included.
+- New: `/subagents session` skips `kind: "subagent"` entries in its Main Session block, because the child files it walks already account for that spend.
+- New: `effort` in an agent's frontmatter is accepted as Claude Code's alias of `thinking` (`low`, `medium`, `high`, `xhigh`, `max`); `thinking` wins when both are set, with a warning. `effort` is no longer reported as an inert field.
+- New: `subagent_budget`, a tool injected into a child whose agent defines `maxTurns` and/or `timeoutMs`. It takes no parameters and reports the turns and prompt time left against the deadline the run actually enforces; `disallowedTools: subagent_budget` withholds it.
+- New: the same run gets one line appended to its system prompt naming the configured limits, independent of the agent's own prompt and of `systemPromptMode` (`replace` included).
+- Behavior change: an agent without `timeoutMs` no longer gets a 10-minute default. Its run is bounded by the 24-hour maximum, which is now the deadline when nothing is configured; an invalid value warns and falls back to that maximum too.
+
 ## 1.8.0
 
 - Fix: a subagent's extensions always observe pi's default non-interactive mode (`"print"`, the same context `pi -p` gives) instead of inheriting the launching session's run mode, so an extension that gates on `ctx.mode` — a pane integration treating every non-tui session as a root — no longer reads a child launched from a TUI pane as a second root reporting to the same pane, which left the pane stuck on "working" forever after a turn that used `subagent`.
