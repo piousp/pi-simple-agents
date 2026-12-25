@@ -1,9 +1,9 @@
 import { Type } from "typebox";
 import type { AgentToolResult, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import type { AnswerQuestionResult, ChannelAnswerResult } from "./background-jobs.ts";
+import type { AnswerQuestionResult, AskChildResult, ChannelAnswerResult } from "./background-jobs.ts";
 import { SUBAGENT_CALLBACK_TOOL_NAME } from "./extension-binding.ts";
 import { errorToolResult } from "./format-results.ts";
-import { jobNotFoundText } from "./job-view.ts";
+import { describeAskChildResult } from "./job-view.ts";
 import { isNotBlank } from "./overrides.ts";
 import type { ValidationResult } from "./validate.ts";
 
@@ -17,9 +17,17 @@ export type AnswerOutcome =
   | { readonly kind: "unknown-question"; readonly questionId: string }
   | { readonly kind: "rejected"; readonly questionId: string; readonly error: string };
 
-// The edge to the session this tool belongs to: the questions this session's
-// own jobs' children asked, answered by the id the registry minted for each.
+// What one ask reports back to the tool: the id the question was opened under,
+// or the guard it stopped at, already worded for the model to read.
+export type AskOutcome =
+  | { readonly ok: true; readonly questionId: string }
+  | { readonly ok: false; readonly error: string };
+
+// The edge to the session this tool belongs to: the direct child jobs it may
+// ask, and the questions its own jobs' children asked it, answered by the id
+// the registry minted for each.
 export interface SessionQuestionEdge {
+  askChild(jobId: string, question: string): Promise<AskOutcome>;
   answerChildQuestion(questionId: string, answer: string): Promise<AnswerOutcome>;
 }
 
@@ -128,6 +136,13 @@ export function answerOutcomeOfRegistry(result: AnswerQuestionResult): AnswerOut
   return { kind: "rejected", questionId: result.questionId, error: `the answer could not be delivered: ${result.error}` };
 }
 
+// The same outcome for an ask of a direct child: the registry's own guard
+// chain, worded once in src/job-view.ts, is what the model reads as the error.
+export function askOutcomeOfRegistry(jobId: string, result: AskChildResult): AskOutcome {
+  if (result.kind === "asked") return { ok: true, questionId: result.question.id };
+  return { ok: false, error: describeAskChildResult(jobId, result) };
+}
+
 // The one result shape an ask has: the id the question was opened under, which
 // is what the later answer message will name.
 function askedResult(questionId: string): AgentToolResult<unknown> {
@@ -141,10 +156,20 @@ async function askQuestion(
   host: CallbackToolHost,
   params: { question: string; to?: string },
 ): Promise<AgentToolResult<unknown>> {
-  // A target names a job of this session, and nothing routes a question to a
-  // child: the refusal comes before anything is asked, so no question is
-  // opened that no one can receive.
-  if (params.to !== undefined) return errorToolResult(jobNotFoundText(params.to));
+  // A target names a direct child job of this session: the question goes into
+  // that child's live session, and the id comes back at once like any other
+  // ask.
+  if (params.to !== undefined) {
+    const session = host.session;
+    if (session === undefined) {
+      return errorToolResult(
+        `this session cannot ask job ${params.to}: no job registry of its own is wired to this tool, so the only question it can open is the one to its caller.`,
+      );
+    }
+    const outcome = await session.askChild(params.to, params.question);
+    if (outcome.ok) return askedResult(outcome.questionId);
+    return errorToolResult(outcome.error);
+  }
   const launcher = host.launcher;
   if (launcher === undefined) {
     return errorToolResult(

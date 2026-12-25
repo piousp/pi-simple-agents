@@ -2,8 +2,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { AgentToolResult, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import type { AgentConfig } from "../../src/agents.ts";
-import { createSubagentCallbackTool } from "../../src/callback-tool.ts";
+import { askOutcomeOfRegistry, createSubagentCallbackTool } from "../../src/callback-tool.ts";
 import { resolveChildTools } from "../../src/extension-binding.ts";
+import type { AskChildResult, JobSnapshot } from "../../src/background-jobs.ts";
 
 // The tool never reads its context, so an empty stand-in is enough and keeps
 // these tests free of the SDK's session plumbing.
@@ -86,7 +87,10 @@ test("subagent_callback: ask with no target opens the question on the launcher e
 // than opening a question nobody will ever see.
 test("subagent_callback: ask with no target in a top-level session is refused and names the target field", async () => {
   const tool = createSubagentCallbackTool({
-    session: { answerChildQuestion: async (questionId) => ({ kind: "unknown-question", questionId }) },
+    session: {
+      askChild: async (jobId) => ({ ok: false, error: `no job ${jobId} in this session` }),
+      answerChildQuestion: async (questionId) => ({ kind: "unknown-question", questionId }),
+    },
   });
 
   const result = await tool.execute("call-ask-top", { action: "ask", question: "which branch?" }, undefined, undefined, ctx);
@@ -95,6 +99,85 @@ test("subagent_callback: ask with no target in a top-level session is refused an
   const text = textOf(result);
   assert.match(text, /"to"/);
   assert.match(text, /direct child job/);
+});
+
+// T31: the other direction of an ask. A call that names a target asks a direct
+// child job, so it goes to this session's own registry — the only party that
+// holds the child's live session — and the id comes back at once, exactly as
+// the launcher ask does.
+test("subagent_callback: ask with a target opens the question on this session's own edge and returns its id at once", async () => {
+  const asked: Array<[string, string]> = [];
+  const tool = createSubagentCallbackTool({
+    session: {
+      askChild: async (jobId, question) => {
+        asked.push([jobId, question]);
+        return { ok: true, questionId: "Q1001" };
+      },
+      answerChildQuestion: async (questionId) => ({ kind: "unknown-question", questionId }),
+    },
+  });
+
+  const result = await within(
+    1_000,
+    tool.execute("call-ask-to", { action: "ask", to: "S1002", question: "which schema?" }, undefined, undefined, ctx),
+  );
+
+  assert.equal(result.isError, undefined);
+  assert.match(textOf(result), /Q1001/);
+  assert.deepEqual(asked, [["S1002", "which schema?"]]);
+});
+
+// T32: every guard an ask of a direct child can stop at is a refusal the model
+// reads, each in the guard's own wording: the job is not there, it already
+// settled, it is being cancelled, it has no live session yet, or the delivery
+// failed. The wording is pinned here as a literal, not computed.
+test("subagent_callback: an ask a guard refuses becomes that guard's error text", async () => {
+  const snapshot = (state: JobSnapshot["state"]): JobSnapshot => ({
+    id: "S1001",
+    runId: "r1",
+    startedAt: 1_000,
+    task: { agent: "scout", task: "x" },
+    progress: { agent: "scout", runningTools: [], history: [], done: false },
+    state,
+  });
+  const running = snapshot({ status: "running" });
+  const guards: Array<{ result: AskChildResult; wording: RegExp }> = [
+    { result: { kind: "not-found", jobId: "S9999" }, wording: /No job with id "S9999" in this session/ },
+    {
+      result: {
+        kind: "not-running",
+        job: snapshot({
+          status: "completed",
+          settledAt: 2_000,
+          result: { agent: "scout", task: "x", status: "success", finalText: "ok", durationMs: 1 },
+        }),
+      },
+      wording: /Job S1001 is already completed \u2014 nothing to ask/,
+    },
+    { result: { kind: "cancelling", job: snapshot({ status: "cancelling", reason: "user" }) }, wording: /Job S1001 is cancelling \u2014 nothing to ask/ },
+    { result: { kind: "not-live", job: running }, wording: /has no live session yet .* \u2014 nothing to ask/ },
+    { result: { kind: "failed", job: running, error: "message boom" }, wording: /Failed to ask job S1001: message boom/ },
+  ];
+
+  for (const { result, wording } of guards) {
+    const tool = createSubagentCallbackTool({
+      session: {
+        askChild: async (jobId) => askOutcomeOfRegistry(jobId, result),
+        answerChildQuestion: async (questionId) => ({ kind: "unknown-question", questionId }),
+      },
+    });
+
+    const refused = await tool.execute(
+      "call-ask-guard",
+      { action: "ask", to: "S9999", question: "may I deploy?" },
+      undefined,
+      undefined,
+      ctx,
+    );
+
+    assert.equal(refused.isError, true, `expected the ${result.kind} guard to refuse the ask`);
+    assert.match(textOf(refused), wording);
+  }
 });
 
 // T13: in an injected copy the launcher edge is the first place an answer is
@@ -112,6 +195,7 @@ test("subagent_callback: answer tries the launcher edge first and reports the an
       },
     },
     session: {
+      askChild: async (jobId) => ({ ok: false, error: `no job ${jobId} in this session` }),
       answerChildQuestion: async (questionId) => {
         sessionCalls += 1;
         return { kind: "unknown-question", questionId };
@@ -142,6 +226,7 @@ test("subagent_callback: answer falls through to this session's own edge when th
       },
     },
     session: {
+      askChild: async (jobId) => ({ ok: false, error: `no job ${jobId} in this session` }),
       answerChildQuestion: async (questionId) => {
         calls.push(`session:${questionId}`);
         return { kind: "answered", questionId };
@@ -165,7 +250,10 @@ test("subagent_callback: answer with an id neither edge knows is an explicit err
       ask: () => "Q1001",
       answer: async (questionId) => ({ kind: "unknown-question", questionId }),
     },
-    session: { answerChildQuestion: async (questionId) => ({ kind: "unknown-question", questionId }) },
+    session: {
+      askChild: async (jobId) => ({ ok: false, error: `no job ${jobId} in this session` }),
+      answerChildQuestion: async (questionId) => ({ kind: "unknown-question", questionId }),
+    },
   });
 
   const result = await tool.execute("call-answer-unknown", { action: "answer", id: "Q9999", answer: "yes" }, undefined, undefined, ctx);
@@ -182,6 +270,7 @@ test("subagent_callback: answer with an id neither edge knows is an explicit err
 test("subagent_callback: an answer to an already closed question is an explicit error naming the closure", async () => {
   const tool = createSubagentCallbackTool({
     session: {
+      askChild: async (jobId) => ({ ok: false, error: `no job ${jobId} in this session` }),
       answerChildQuestion: async (questionId) => ({
         kind: "rejected",
         questionId,
@@ -217,6 +306,7 @@ test("subagent_callback: a malformed call is refused before any edge is called",
       },
     },
     session: {
+      askChild: async (jobId) => ({ ok: false, error: `no job ${jobId} in this session` }),
       answerChildQuestion: async (questionId) => {
         edgeCalls += 1;
         return { kind: "unknown-question", questionId };

@@ -6,7 +6,7 @@ import type { AgentRunResult } from "./run.ts";
 import { isValidTimeoutMs } from "./run.ts";
 import { isValidMaxTurns } from "./overrides.ts";
 import { runIdDirName } from "./subagent-session.ts";
-import { isActive, type CancelResult, type InjectKind, type InjectResult, type JobQuestionPending, type JobSnapshot } from "./background-jobs.ts";
+import { isActive, type AskChildResult, type CancelResult, type InjectKind, type InjectResult, type JobQuestionPending, type JobSnapshot } from "./background-jobs.ts";
 import type { JobNode } from "./job-tree.ts";
 import {
   RECONCILED_RUN_STATUSES,
@@ -639,6 +639,26 @@ export function describeInjectResult(kind: InjectKind, result: InjectResult): { 
           : `Follow-up handled for job ${result.job.id} (an extension consumed it).`,
         level: "info",
       };
+  }
+}
+
+// Mirrors describeInjectResult for an ask of a direct child: the guard an ask
+// stopped at is what the tool hands the model, so each arm says what happened
+// and names the job it happened to.
+export function describeAskChildResult(jobId: string, result: AskChildResult): string {
+  switch (result.kind) {
+    case "asked":
+      return `Asked job ${result.job.id} question ${result.question.id}. The answer arrives later, as a message in this session.`;
+    case "not-found":
+      return jobNotFoundText(jobId);
+    case "not-running":
+      return `Job ${result.job.id} is already ${result.job.state.status} \u2014 nothing to ask.`;
+    case "cancelling":
+      return `Job ${result.job.id} is cancelling \u2014 nothing to ask.`;
+    case "not-live":
+      return `Job ${result.job.id} is running but has no live session yet (still starting up, or already wrapping up) \u2014 nothing to ask.`;
+    case "failed":
+      return `Failed to ask job ${result.job.id}: ${result.error}`;
   }
 }
 
