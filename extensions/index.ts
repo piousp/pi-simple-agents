@@ -13,7 +13,7 @@ import { runSingleTask, RUN_INDEX } from "../src/task-runner.ts";
 import { validateSubagentParams, resolveAgent, invocationOverrideOf, applyInvocationOverride } from "../src/validate.ts";
 import type { SubagentParams as ValidatedSubagentParams, ValidationResult } from "../src/validate.ts";
 import { buildSubagentToolResult, buildSubagentAckResult, buildJobCompletionMessage, buildChildQuestionMessage, SUBAGENT_RESULT_MESSAGE_TYPE, SUBAGENT_QUESTION_MESSAGE_TYPE, type SubagentJobMessageDetails } from "../src/job-messages.ts";
-import { createJobRegistry, createSettleBarrier, isActive, type JobSnapshot, type SettledJob, type JobTask } from "../src/background-jobs.ts";
+import { createJobRegistry, createSettleBarrier, isActive, type JobQuestionPending, type JobSnapshot, type SettledJob, type JobTask } from "../src/background-jobs.ts";
 import { createJobWidget } from "../src/job-widget.ts";
 import { buildJobListText, buildJobStatusText, buildSubagentSessionText, buildSubagentStatusText, buildHelpText, parseSubagentsCommand, describeCancelResult, describeInjectResult, describeClearResult, jobNotFoundText, NO_JOBS_TEXT, resolveAutoTarget, resolveActiveTarget, ambiguousJobsText, buildRelaunchCandidatesText, buildRelaunchResultText, resolveRelaunchTarget, relaunchNotFoundText, notContinuableText, consumedOrphanText, noTaskText, agentNameNotOnDiskText, isConsumedOrphan, outOfRangeRelaunchFields, NO_RETRYABLE_RUNS_TEXT, NO_CONTINUABLE_RUNS_TEXT, type SubagentStatusAccumulator, type RelaunchKind } from "../src/job-view.ts";
 import { toAggregatedUsage, type RunUsage } from "../src/usage.ts";
@@ -222,8 +222,8 @@ function settledUsageRecord(usage: RunUsage | undefined, agent: string): UsageRe
 // call here). No try/catch: notifyQuestion in src/background-jobs.ts already
 // contains a throwing handler and warns with its cause, so catching here would
 // only lose that reason and leave the question unnotified either way.
-export function deliverChildQuestion(pi: Pick<ExtensionAPI, "sendMessage">, job: JobSnapshot, question: string): void {
-  const { message, options } = buildChildQuestionMessage(job, question);
+export function deliverChildQuestion(pi: Pick<ExtensionAPI, "sendMessage">, job: JobSnapshot, pending: JobQuestionPending): void {
+  const { message, options } = buildChildQuestionMessage(job, pending);
   pi.sendMessage(message, options);
 }
 
@@ -461,6 +461,7 @@ export default async function (
   const jobs = createJobRegistry({
     now: Date.now,
     mintJobId: treeHub.mintJobId,
+    mintQuestionId: treeHub.mintQuestionId,
     onSettled: (job) => {
       deliverJobResult(pi, job);
       // setStatus is a no-op outside the TUI (the host's non-interactive UI
@@ -492,7 +493,7 @@ export default async function (
     // Fired synchronously when a child opens a question: the message wakes the
     // coordinator's turn so it can answer with subagent_job steer, instead of
     // the child blocking until its own timeout goes by.
-    onQuestion: (job, question) => deliverChildQuestion(pi, job, question),
+    onQuestion: (job, pending) => deliverChildQuestion(pi, job, pending),
   });
   const activeRunAgents = () =>
     new Map(jobs.list().filter((j) => isActive(j.state)).map((j) => [j.runId, j.task.agent] as const));

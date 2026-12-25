@@ -3,6 +3,7 @@
 ## 1.10.0
 
 - New: question ids come from one counter shared by the whole process, `Q1001` and up, so one id names exactly one question even when two are asked in the same millisecond.
+- New: a job's callback block lists every question open on it with its own id and direction, and records each closed question's own outcome by id, so more than one question can be open on a job at a time.
 
 ## 1.9.0
 

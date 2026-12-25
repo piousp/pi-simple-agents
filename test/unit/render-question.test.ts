@@ -24,45 +24,45 @@ const CANCELLED_STATE: JobState = {
   result: { agent: "scout", task: "a", durationMs: 1, status: "success", finalText: "done" },
 };
 
-// The open question a fixture reports: the resolver reads its stamp alone, so
-// the text is a stand-in.
-function pendingAt(askedAt: number) {
-  return { question: "may I deploy now?", askedAt };
+// The open question a fixture reports: the resolver reads its id alone, so the
+// text is a stand-in.
+function pendingById(id: string) {
+  return { id, question: "may I deploy now?", askedAt: 1_500, direction: "from-child" as const };
 }
 
 // The snapshot of a job that asked twice and answered once: the second question
-// (askedAt 1500) is the one still open.
+// (Q2) is the one still open.
 function twoQuestionsOpen(): QuestionJobSource {
   return {
     state: RUNNING_STATE,
-    callback: { asked: 2, answered: 1, pending: pendingAt(1500) },
+    callback: { asked: 2, answered: 1, pending: [pendingById("Q2")] },
   };
 }
 
 // The message the child's first question persisted carries the same identity
-// shape as the one buildChildQuestionMessage writes: job id plus the askedAt the
-// registry stamped on callback.pending at the moment it was asked.
+// shape as the one buildChildQuestionMessage writes: job id plus the id the
+// registry minted for that question.
 test("resolveQuestionStatus: the question the job still waits on is pending", () => {
-  const status = resolveQuestionStatus({ jobId: "S1001", askedAt: 1500 }, twoQuestionsOpen());
+  const status = resolveQuestionStatus({ jobId: "S1001", questionId: "Q2" }, twoQuestionsOpen());
   assert.equal(status, "pending");
 });
 
 test("resolveQuestionStatus: an earlier question of a job that did answer one is answered", () => {
-  const status = resolveQuestionStatus({ jobId: "S1001", askedAt: 1000 }, twoQuestionsOpen());
+  const status = resolveQuestionStatus({ jobId: "S1001", questionId: "Q1" }, twoQuestionsOpen());
   assert.equal(status, "answered");
 });
 
 test("resolveQuestionStatus: an earlier question of a job that answered none is closed", () => {
   const status = resolveQuestionStatus(
-    { jobId: "S1001", askedAt: 1000 },
-    { state: RUNNING_STATE, callback: { asked: 2, answered: 0, pending: pendingAt(1500) } },
+    { jobId: "S1001", questionId: "Q1" },
+    { state: RUNNING_STATE, callback: { asked: 2, answered: 0, pending: [pendingById("Q2")] } },
   );
   assert.equal(status, "closed");
 });
 
 test("resolveQuestionStatus: a question of a cancelled job is cancelled", () => {
   const status = resolveQuestionStatus(
-    { jobId: "S1001", askedAt: 1000 },
+    { jobId: "S1001", questionId: "Q1" },
     { state: CANCELLED_STATE, callback: { asked: 1, answered: 0 } },
   );
   assert.equal(status, "cancelled");
@@ -70,14 +70,14 @@ test("resolveQuestionStatus: a question of a cancelled job is cancelled", () => 
 
 test("resolveQuestionStatus: a question of a job being cancelled is cancelled", () => {
   const status = resolveQuestionStatus(
-    { jobId: "S1001", askedAt: 1000 },
+    { jobId: "S1001", questionId: "Q1" },
     { state: CANCELLING_STATE, callback: { asked: 1, answered: 0 } },
   );
   assert.equal(status, "cancelled");
 });
 
 test("resolveQuestionStatus: a question whose job left the registry is pending", () => {
-  const status = resolveQuestionStatus({ jobId: "S1001", askedAt: 1500 }, undefined);
+  const status = resolveQuestionStatus({ jobId: "S1001", questionId: "Q2" }, undefined);
   assert.equal(status, "pending");
 });
 
@@ -97,15 +97,15 @@ test("resolveQuestionStatus: a message with no details is pending", () => {
 // record names that question's own ending, which is the one that counts.
 test("resolveQuestionStatus: the question a job left unanswered stays closed, whatever the totals say", () => {
   const status = resolveQuestionStatus(
-    { jobId: "S1001", askedAt: 1000 },
+    { jobId: "S1001", questionId: "Q1" },
     {
       state: { status: "running" },
       callback: {
         asked: 2,
         answered: 1,
         settled: [
-          { askedAt: 1000, outcome: "expired" },
-          { askedAt: 1500, outcome: "answered" },
+          { id: "Q1", outcome: "closed" },
+          { id: "Q2", outcome: "answered" },
         ],
       },
     },
@@ -118,15 +118,15 @@ test("resolveQuestionStatus: the question a job left unanswered stays closed, wh
 // this question does.
 test("resolveQuestionStatus: the question a cancel ended reads cancelled although the job answered another", () => {
   const status = resolveQuestionStatus(
-    { jobId: "S1001", askedAt: 2000 },
+    { jobId: "S1001", questionId: "Q2" },
     {
       state: { status: "running" },
       callback: {
         asked: 2,
         answered: 1,
         settled: [
-          { askedAt: 1000, outcome: "answered" },
-          { askedAt: 2000, outcome: "cancelled" },
+          { id: "Q1", outcome: "answered" },
+          { id: "Q2", outcome: "cancelled" },
         ],
       },
     },
@@ -140,17 +140,35 @@ test("resolveQuestionStatus: the question a cancel ended reads cancelled althoug
 // The record next to it belongs to another question and must not be borrowed.
 test("resolveQuestionStatus: with no record for this question the lifetime totals still decide", () => {
   const status = resolveQuestionStatus(
-    { jobId: "S1001", askedAt: 1000 },
+    { jobId: "S1001", questionId: "Q1" },
     {
       state: { status: "running" },
       callback: {
         asked: 2,
         answered: 1,
-        settled: [{ askedAt: 2000, outcome: "expired" }],
+        settled: [{ id: "Q2", outcome: "closed" }],
       },
     },
   );
   assert.equal(status, "answered");
+});
+
+// T8: identity is the question's own id. The job holds one question open and
+// another closed: each id is read on its own, so neither question borrows the
+// other's ending.
+test("resolveQuestionStatus: a question is pending while its own id is open and takes its own recorded ending, never another question's", () => {
+  const snapshot: QuestionJobSource = {
+    state: RUNNING_STATE,
+    callback: {
+      asked: 2,
+      answered: 1,
+      pending: [{ id: "Q1", question: "may I deploy now?", askedAt: 2_000, direction: "from-child" }],
+      settled: [{ id: "Q2", outcome: "answered" }],
+    },
+  };
+
+  assert.equal(resolveQuestionStatus({ jobId: "S1001", questionId: "Q1" }, snapshot), "pending");
+  assert.equal(resolveQuestionStatus({ jobId: "S1001", questionId: "Q2" }, snapshot), "answered");
 });
 
 // One row per status of the closed set: the renderer picks a background and a
@@ -211,7 +229,7 @@ function questionMessage(details: Partial<SubagentQuestionMessageDetails> = {}) 
       runId: "call-1",
       task: { agent: "scout", task: "may I deploy now?" },
       question: "may I deploy now?",
-      askedAt: 1500,
+      questionId: "Q1",
       ...details,
     },
   };
@@ -248,7 +266,7 @@ test("createRenderSubagentQuestionMessage: an unanswered question renders on the
 // success background — the answer is what the question was for.
 test("createRenderSubagentQuestionMessage: an answered question renders on the success background with its suffix", () => {
   const job = jobOf({ status: "running" }, { asked: 1, answered: 1 });
-  const text = renderQuestion(job, { askedAt: 1000 }).render(RENDER_WIDTH).join("\n");
+  const text = renderQuestion(job, { questionId: "Q1" }).render(RENDER_WIDTH).join("\n");
   assert.match(text, /<bg:toolSuccessBg>/);
   assert.match(text, /\u00b7 answered/);
   assert.doesNotMatch(text, /<bg:toolPendingBg>/);
@@ -259,8 +277,8 @@ test("createRenderSubagentQuestionMessage: an answered question renders on the s
 // settled under it). The block must not keep looking open: it goes to the error
 // background and says the question got no answer.
 test("createRenderSubagentQuestionMessage: a question settled without an answer renders on the error background", () => {
-  const job = jobOf({ status: "running" }, { asked: 2, answered: 0, pending: { question: "and now?", askedAt: 1500 } });
-  const text = renderQuestion(job, { askedAt: 1000 }).render(RENDER_WIDTH).join("\n");
+  const job = jobOf({ status: "running" }, { asked: 2, answered: 0, pending: [pendingById("Q2")] });
+  const text = renderQuestion(job, { questionId: "Q1" }).render(RENDER_WIDTH).join("\n");
   assert.match(text, /<bg:toolErrorBg>/);
   assert.match(text, /\u00b7 no answer/);
   assert.doesNotMatch(text, /<bg:toolPendingBg>/);
@@ -277,7 +295,7 @@ test("createRenderSubagentQuestionMessage: a question its cancelled job left ope
     reason: "user",
     result: { agent: "scout", task: "may I deploy now?", durationMs: 1, status: "error", error: "run was aborted" },
   }, { asked: 1, answered: 0 });
-  const text = renderQuestion(job, { askedAt: 1000 }).render(RENDER_WIDTH).join("\n");
+  const text = renderQuestion(job, { questionId: "Q1" }).render(RENDER_WIDTH).join("\n");
   assert.match(text, /<bg:toolErrorBg>/);
   assert.match(text, /\u00b7 cancelled/);
   assert.doesNotMatch(text, /\u00b7 no answer/);
@@ -290,7 +308,7 @@ test("createRenderSubagentQuestionMessage: a question its cancelled job left ope
 // every paint: the same instance moves from pending to answered on its second
 // render, without the renderer being called again.
 test("createRenderSubagentQuestionMessage: one component re-resolves the status on each paint", () => {
-  const pending = jobOf({ status: "running" }, { asked: 1, answered: 0, pending: { question: "may I deploy now?", askedAt: 1500 } });
+  const pending = jobOf({ status: "running" }, { asked: 1, answered: 0, pending: [pendingById("Q1")] });
   const answered = jobOf({ status: "running" }, { asked: 1, answered: 1 });
   let lookups = 0;
   const renderer = createRenderSubagentQuestionMessage(() => (lookups++ === 0 ? pending : answered));

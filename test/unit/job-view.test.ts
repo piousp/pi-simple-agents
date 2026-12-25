@@ -1282,27 +1282,27 @@ test("buildHelpText: the peek line says fullscreen and no longer offers w", () =
 // plus how to answer it.
 test("buildJobListText/buildJobStatusText: a pending question shows the wait and the question, previewed in the list and whole in the status", () => {
   const longQuestion = "x".repeat(90);
-  const pending = runningJob({ callback: { asked: 1, answered: 0, pending: { question: longQuestion, askedAt: 1_000 } } });
+  const pending = runningJob({ callback: { asked: 1, answered: 0, pending: [{ id: "Q1001", question: longQuestion, askedAt: 1_000, direction: "from-child" }] } });
 
   // List: the waiting line follows the job's task line, the elapsed comes from
   // askedAt, and the question is cut at the shared 80-cell preview width.
   const listLines = buildJobListText([pending], 61_000, theme).split("\n");
-  assert.equal(listLines.at(-1), `  waiting for answer (1m 00s): ${"x".repeat(79)}\u2026`);
+  assert.equal(listLines.at(-1), `  waiting for answer (1m 00s): Q1001 ${"x".repeat(79)}\u2026`);
   assert.ok(!listLines.at(-1)!.includes(longQuestion));
 
   // Status: the same segment with the question complete, then how to answer it.
   const status = buildJobStatusText(pending, 61_000, theme);
   assert.ok(status.includes(`waiting for answer (1m 00s): ${longQuestion}`), status);
   assert.ok(
-    status.split("\n").includes('  Answer with the subagent_job tool \u2014 action "steer" (or "followUp") and id S1003.'),
+    status.split("\n").includes('  Answer with the subagent_callback tool \u2014 action "answer", id Q1001.'),
     status,
   );
 
   // A multi-line question previews as its first line in the list...
   const multiline = runningJob({
-    callback: { asked: 2, answered: 1, pending: { question: "may I deploy now?\nsecond line", askedAt: 1_000 } },
+    callback: { asked: 2, answered: 1, pending: [{ id: "Q1002", question: "may I deploy now?\nsecond line", askedAt: 1_000, direction: "from-child" }] },
   });
-  assert.ok(buildJobListText([multiline], 61_000, theme).split("\n").includes("  waiting for answer (1m 00s): may I deploy now?"));
+  assert.ok(buildJobListText([multiline], 61_000, theme).split("\n").includes("  waiting for answer (1m 00s): Q1002 may I deploy now?"));
   // ...while the status view shows it whole, second line included.
   assert.ok(
     buildJobStatusText(multiline, 61_000, theme).includes("waiting for answer (1m 00s): may I deploy now?\nsecond line"),
@@ -1321,22 +1321,48 @@ test("buildJobListText/buildJobStatusText: a pending question shows the wait and
 });
 
 // T40: the answer line is one text, shared with the question message, and it
-// names both actions because either one reaches the open question — a steer
-// interrupts the live turn, a followUp queues behind it.
-test("buildJobStatusText: a pending question's answer line names both actions and the job id", () => {
-  const pending = runningJob({ callback: { asked: 1, answered: 0, pending: { question: "may I deploy now?", askedAt: 1_000 } } });
+// names the action and the question id — the id is what tells two open
+// questions of one job apart.
+test("buildJobStatusText: a pending question's answer line names the action and the question id", () => {
+  const pending = runningJob({ callback: { asked: 1, answered: 0, pending: [{ id: "Q1001", question: "may I deploy now?", askedAt: 1_000, direction: "from-child" }] } });
 
   const lines = buildJobStatusText(pending, 61_000, theme).split("\n");
   assert.ok(
-    lines.includes('  Answer with the subagent_job tool \u2014 action "steer" (or "followUp") and id S1003.'),
+    lines.includes('  Answer with the subagent_callback tool \u2014 action "answer", id Q1001.'),
     lines.join("\n"),
   );
+});
+
+// T9: several questions can be open on one job at a time. The one-line views
+// name the oldest (the list adds how many more there are), and the status view
+// lists every one with its own answer hint — the id is what an answer carries.
+test("buildJobListText/buildJobStatusText/buildJobsWidgetLines: open questions show the oldest, the count and each hint", () => {
+  const first = { id: "Q1001", question: "may I deploy now?", askedAt: 1_000, direction: "from-child" as const };
+  const second = { id: "Q1002", question: "and which schema?", askedAt: 1_000, direction: "to-child" as const };
+  const pending = runningJob({ callback: { asked: 2, answered: 0, pending: [first, second] } });
+
+  // List: one line for the job, the oldest question first and the count of the
+  // rest beside it.
+  const list = buildJobListText([pending], 61_000, theme);
+  assert.ok(list.includes("  waiting for answer (1m 00s): Q1001 may I deploy now? (+1 more)"), list);
+  assert.ok(!list.includes("Q1002"), list);
+
+  // Status: every open question, each with its own hint.
+  const status = buildJobStatusText(pending, 61_000, theme);
+  assert.ok(status.includes("  waiting for answer (1m 00s): may I deploy now?"), status);
+  assert.ok(status.includes('  Answer with the subagent_callback tool \u2014 action "answer", id Q1001.'), status);
+  assert.ok(status.includes("  waiting for answer (1m 00s): and which schema?"), status);
+  assert.ok(status.includes('  Answer with the subagent_callback tool \u2014 action "answer", id Q1002.'), status);
+
+  // Widget: one line per job, so the marker appears once whatever the count.
+  const widget = buildJobsWidgetLines([pending], 2_000, theme)![0];
+  assert.equal(widget.split("(waiting for answer)").length, 2, widget);
 });
 
 // T39: the widget holds one line per job and has no room for a question, so the
 // blocking state can only be a tail suffix — and only while a question is open.
 test("buildJobsWidgetLines: an open question appends the '(waiting for answer)' suffix and moves nothing else", () => {
-  const pending = runningJob({ callback: { asked: 1, answered: 0, pending: { question: "may I deploy now?", askedAt: 1_500 } } });
+  const pending = runningJob({ callback: { asked: 1, answered: 0, pending: [{ id: "Q1001", question: "may I deploy now?", askedAt: 1_500, direction: "from-child" }] } });
   const answered = runningJob({ callback: { asked: 1, answered: 1 } });
   const quiet = "\u25ef S1003 <accent>scout</accent> <dim>waiting</dim> Find all fetch() calls in src/  <dim>1s</dim>";
 

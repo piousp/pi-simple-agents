@@ -1,11 +1,12 @@
 import { buildProgressLine, activityWord, type ProgressTheme } from "./progress.ts";
+import { answerHint } from "./job-messages.ts";
 import { firstLine, truncate } from "./text-utils.ts";
 import { formatRunUsage, formatTokens } from "./usage.ts";
 import type { AgentRunResult } from "./run.ts";
 import { isValidTimeoutMs } from "./run.ts";
 import { isValidMaxTurns } from "./overrides.ts";
 import { runIdDirName } from "./subagent-session.ts";
-import { isActive, type CancelResult, type InjectKind, type InjectResult, type JobCallbackPending, type JobSnapshot } from "./background-jobs.ts";
+import { isActive, type CancelResult, type InjectKind, type InjectResult, type JobQuestionPending, type JobSnapshot } from "./background-jobs.ts";
 import type { JobNode } from "./job-tree.ts";
 import {
   RECONCILED_RUN_STATUSES,
@@ -51,19 +52,10 @@ const WIDGET_MODEL_WIDTH = 32;
 // status — and none of them can drift apart.
 export const WAITING_FOR_ANSWER = "waiting for answer";
 
-// An open question is answered through the job tool: a steer interrupts the
-// live turn, a followUp queues behind it, and the registry gives either one to
-// the waiting question. One text for every caller that has to say how to
-// answer — this module's status view and the injected question message
-// (src/job-messages.ts).
-export function answerHint(jobId: string): string {
-  return `Answer with the subagent_job tool \u2014 action "steer" (or "followUp") and id ${jobId}.`;
-}
-
 // How long the question has been open is the reader's cue to act, so it rides
 // in the segment's own prefix; each view then appends the question at its own
 // width (the one-line list previews it, the detailed views show it whole).
-function waitingPrefix(pending: JobCallbackPending, now: number): string {
+function waitingPrefix(pending: JobQuestionPending, now: number): string {
   return `${WAITING_FOR_ANSWER} (${formatElapsed(now - pending.askedAt)}):`;
 }
 
@@ -72,7 +64,7 @@ function unfinishedTaskLine(job: JobNode, now: number, theme: ProgressTheme): st
 
   const cancelling = job.state.status === "cancelling";
   const marker = cancelling ? "\u25cc" : "\u25ef"; // cancelling / running
-  const waiting = job.callback?.pending !== undefined ? ` (${WAITING_FOR_ANSWER})` : "";
+  const waiting = (job.callback?.pending?.length ?? 0) > 0 ? ` (${WAITING_FOR_ANSWER})` : "";
   const suffix = `${cancelling ? " (cancelling)" : ""}${waiting}`;
   const elapsed = theme.fg("dim", formatElapsed(now - job.startedAt));
 
@@ -161,9 +153,12 @@ function buildJobListEntry(job: JobSnapshot, now: number, theme: ProgressTheme):
     case "cancelling": {
       // The waiting line follows the task line: the job is alive, what it is
       // doing is the progress line, and why it is not getting on with it is
-      // the question below.
-      const pending = job.callback?.pending;
-      const waiting = pending ? [`  ${waitingPrefix(pending, now)} ${truncate(firstLine(pending.question))}`] : [];
+      // the question below. The line names the oldest question and counts the
+      // rest, which the status view then lists.
+      const open = job.callback?.pending ?? [];
+      const oldest = open[0];
+      const more = open.length > 1 ? ` (+${open.length - 1} more)` : "";
+      const waiting = oldest ? [`  ${waitingPrefix(oldest, now)} ${oldest.id} ${truncate(firstLine(oldest.question))}${more}`] : [];
       return [...header, buildProgressLine(job.progress, theme), ...waiting].join("\n");
     }
     case "errored":
@@ -564,11 +559,11 @@ export function buildJobStatusText(job: JobSnapshot, now: number, theme: Progres
     ...headerBlock(`${job.id} ${job.state.status} \u00b7 ${formatElapsed(now - job.startedAt)}`, job),
     `  ${theme.fg("accent", job.task.agent)} ${theme.fg("dim", `\u00b7 activity: ${activityWord(job.progress)}`)}`,
   ];
-  const pending = job.callback?.pending;
-  if (pending) {
-    // The detailed view: the question whole, and the one line that unblocks it.
+  // The detailed view: every open question whole, each with the one line that
+  // unblocks it.
+  for (const pending of job.callback?.pending ?? []) {
     lines.push(`  ${waitingPrefix(pending, now)} ${pending.question}`);
-    lines.push(`  ${answerHint(job.id)}`);
+    lines.push(`  ${answerHint(pending.id)}`);
   }
   const history = job.progress.history;
   if (history.length > 0) {

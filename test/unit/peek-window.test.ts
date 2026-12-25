@@ -1554,7 +1554,7 @@ test("buildPeekLines: the footer always offers the thinking toggle beside the sc
 // (where the reader already looks for how long the job has been going) and
 // before the usage footer, which keeps its place at the tail.
 test("buildHeader: an open question adds a '· waiting for answer' segment after the elapsed one and leaves the rest of the header alone", () => {
-  const pending = runningJob({ callback: { asked: 1, answered: 0, pending: { question: "may I deploy now?", askedAt: 0 } } });
+  const pending = runningJob({ callback: { asked: 1, answered: 0, pending: [{ id: "Q1001", question: "may I deploy now?", askedAt: 0, direction: "from-child" }] } });
   assert.equal(
     buildHeader(pending, 5_000, theme),
     "S1001 <accent>scout</accent> <accent>running</accent> \u00b7 5s \u00b7 waiting for answer",
@@ -1562,7 +1562,7 @@ test("buildHeader: an open question adds a '· waiting for answer' segment after
 
   const usage = { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, cost: 0.01, isSubscription: false, context: undefined };
   const withUsage = runningJob({
-    callback: { asked: 1, answered: 0, pending: { question: "may I deploy now?", askedAt: 0 } },
+    callback: { asked: 1, answered: 0, pending: [{ id: "Q1001", question: "may I deploy now?", askedAt: 0, direction: "from-child" }] },
     progress: { agent: "scout", runningTools: [], history: [], done: false, usage },
   });
   assert.equal(

@@ -4076,7 +4076,8 @@ test("wiring: the subagent-question message renderer renders an unknown job's qu
       runId: "call-1",
       task: { agent: "scout", task: "may I deploy now?" },
       question: "may I deploy now?",
-      askedAt: 1500,
+      questionId: "Q1001",
+      direction: "from-child",
     },
   };
   const component = registered!(message as any, { expanded: false, outputPad: 1 } as any, fakeTheme as any) as any;
