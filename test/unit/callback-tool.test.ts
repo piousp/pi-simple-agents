@@ -2,8 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { AgentToolResult, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import type { AgentConfig } from "../../src/agents.ts";
-import type { CallbackChannel, CallbackSettlement } from "../../src/background-jobs.ts";
-import { CALLBACK_DEFAULT_TIMEOUT_MS, createSubagentCallbackTool } from "../../src/callback-tool.ts";
+import { createSubagentCallbackTool } from "../../src/callback-tool.ts";
 import { resolveChildTools } from "../../src/extension-binding.ts";
 
 // The tool never reads its context, so an empty stand-in is enough and keeps
@@ -11,8 +10,7 @@ import { resolveChildTools } from "../../src/extension-binding.ts";
 const ctx = {} as ExtensionToolContext;
 
 test("description: tells the child the tool is injected at startup even when its role does not list it", () => {
-  const channel: CallbackChannel = { ask: () => ({ ok: false, reason: "already-open" } as never) };
-  const tool = createSubagentCallbackTool(channel);
+  const tool = createSubagentCallbackTool({});
 
   // The child's agent file lists its own tools; without this line a model can
   // read that list as "this tool is not mine" and never use a capability the
@@ -20,44 +18,6 @@ test("description: tells the child the tool is injected at startup even when its
   assert.match(tool.description, /injected into every subagent session at startup/);
   assert.match(tool.description, /whether or not the agent's own tool list names it/);
 });
-
-// A channel whose single open question is settled by the test, not by a clock:
-// `settle` answers it, `fail` rejects it (the late-settlement case), and a test
-// that never calls either leaves the question waiting until the tool's timeout.
-function controllableChannel() {
-  const questions: string[] = [];
-  let closes = 0;
-  let resolve!: (settlement: CallbackSettlement) => void;
-  let reject!: (error: unknown) => void;
-  const settled = new Promise<CallbackSettlement>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  const channel: CallbackChannel = {
-    ask: (question) => {
-      questions.push(question);
-      return { ok: true, settled, close: () => { closes += 1; } };
-    },
-  };
-  return { channel, questions, closeCount: () => closes, settle: resolve, fail: reject };
-}
-
-// A channel that mirrors the registry's one-question-at-a-time rule: the first
-// ask stays open until its own close runs, and every ask after it is refused.
-function oneQuestionChannel(): CallbackChannel {
-  let open = false;
-  return {
-    ask: () => {
-      if (open) return { ok: false };
-      open = true;
-      return {
-        ok: true,
-        settled: new Promise<CallbackSettlement>(() => {}),
-        close: () => { open = false; },
-      };
-    },
-  };
-}
 
 function textOf(result: AgentToolResult<unknown>): string {
   const block = result.content[0];
@@ -67,8 +27,7 @@ function textOf(result: AgentToolResult<unknown>): string {
 
 // A tool that never comes back would hang the runner instead of failing it, so
 // every test whose point is that the call RETURNED races the call against this
-// real-time budget: generous next to the 20ms timeouts these tests use, and
-// short enough to fail fast when the waiting path is missing.
+// real-time budget: short enough to fail fast when a waiting path is left in.
 async function within<T>(ms: number, work: Promise<T>): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   const guard = new Promise<never>((_, reject) => {
@@ -81,108 +40,12 @@ async function within<T>(ms: number, work: Promise<T>): Promise<T> {
   }
 }
 
-test("subagent_callback: an answered question returns the answer verbatim as the tool result text", async () => {
-  const fake = controllableChannel();
-  const tool = createSubagentCallbackTool(fake.channel);
-
-  const running = tool.execute("call-1", { question: "which branch should I target?" }, undefined, undefined, ctx);
-  fake.settle({ status: "answered", answer: "feat/subagent-callback" });
-  const result = await running;
-
-  assert.deepEqual(fake.questions, ["which branch should I target?"]);
-  assert.equal(textOf(result), "feat/subagent-callback");
-  assert.equal(result.isError, undefined);
-  assert.equal(fake.closeCount(), 1);
-});
-
-test("subagent_callback: an unanswered question returns an error naming the wait and withdraws it", async () => {
-  const fake = controllableChannel();
-  const tool = createSubagentCallbackTool(fake.channel);
-
-  const result = await within(1_000, tool.execute("call-2", { question: "which branch?", timeoutMs: 20 }, undefined, undefined, ctx));
-
-  assert.equal(result.isError, true);
-  assert.match(textOf(result), /no answer within 20 ?ms/);
-  assert.equal(fake.closeCount(), 1);
-});
-
-test("subagent_callback: an aborted wait returns an error naming the abort and withdraws the question", async () => {
-  const fake = controllableChannel();
-  const tool = createSubagentCallbackTool(fake.channel);
-  const controller = new AbortController();
-
-  // A timeout far longer than the guard below: only honouring the abort can
-  // make this call return in time.
-  const running = tool.execute("call-3", { question: "which branch?", timeoutMs: 5_000 }, controller.signal, undefined, ctx);
-  controller.abort();
-  const result = await within(1_000, running);
-
-  assert.equal(result.isError, true);
-  assert.match(textOf(result), /abort/i);
-  assert.equal(fake.closeCount(), 1);
-});
-
-test("subagent_callback: a second question is refused while one is already waiting", async () => {
-  const tool = createSubagentCallbackTool(oneQuestionChannel());
-
-  const first = tool.execute("call-4a", { question: "which branch?", timeoutMs: 20 }, undefined, undefined, ctx);
-  const second = await within(1_000, tool.execute("call-4b", { question: "and now?", timeoutMs: 20 }, undefined, undefined, ctx));
-
-  // Both facts the refusal has to carry: a question is already open, and the
-  // only way to ask again is after it is answered or expires.
-  assert.equal(second.isError, true);
-  const text = textOf(second);
-  assert.match(text, /already waiting/);
-  assert.match(text, /answered or expires/);
-  await first;
-});
-
-test("subagent_callback: a blank question or an out-of-range timeout is rejected before anything is asked", async () => {
-  const fake = controllableChannel();
-  const tool = createSubagentCallbackTool(fake.channel);
-
-  const blank = await within(1_000, tool.execute("call-6a", { question: "   " }, undefined, undefined, ctx));
-  const zero = await within(1_000, tool.execute("call-6b", { question: "which branch?", timeoutMs: 0 }, undefined, undefined, ctx));
-
-  assert.equal(blank.isError, true);
-  assert.match(textOf(blank), /question/);
-  assert.equal(zero.isError, true);
-  assert.match(textOf(zero), /timeoutMs/);
-  // Nothing reached the channel: a bad call never opens a question the parent
-  // would then have to answer.
-  assert.deepEqual(fake.questions, []);
-});
-
-test("subagent_callback: a settlement arriving after the timeout changes nothing and leaks no rejection", async () => {
-  const fake = controllableChannel();
-  const tool = createSubagentCallbackTool(fake.channel);
-  const rejections: unknown[] = [];
-  const collect = (reason: unknown): void => { rejections.push(reason); };
-  process.on("unhandledRejection", collect);
-  try {
-    const result = await within(1_000, tool.execute("call-5", { question: "which branch?", timeoutMs: 20 }, undefined, undefined, ctx));
-    const timedOut = textOf(result);
-
-    // The channel fails AFTER the tool already gave up: whoever stopped waiting
-    // has to leave this rejection handled, and the result it returned stands.
-    fake.fail(new Error("the parent channel failed too late"));
-    await new Promise((resolve) => setTimeout(resolve, 20));
-
-    assert.deepEqual(rejections, []);
-    assert.equal(result.isError, true);
-    assert.equal(textOf(result), timedOut);
-    assert.match(timedOut, /no answer within 20 ?ms/);
-  } finally {
-    process.off("unhandledRejection", collect);
-  }
-});
-
-// The definition is the model's whole view of this tool — the name it calls, the
-// label the host renders, the description it reads before deciding to call, and
-// the schema its arguments are validated against before execute runs. All four
-// are public surface, so all four are pinned here.
-test("subagent_callback: the definition names the tool and declares a question plus an optional timeout", () => {
-  const tool = createSubagentCallbackTool(controllableChannel().channel);
+// T10: the definition is the model's whole view of this tool — the name it
+// calls, the label the host renders, the description it reads before deciding
+// to call, and the schema its arguments are validated against before execute
+// runs. All four are public surface, so all four are pinned here.
+test("subagent_callback: the definition keeps the tool name and declares action, to, question, id and answer, with no timeout", () => {
+  const tool = createSubagentCallbackTool({});
   const schema = tool.parameters as unknown as {
     properties?: Record<string, unknown>;
     required?: readonly string[];
@@ -191,9 +54,188 @@ test("subagent_callback: the definition names the tool and declares a question p
   assert.equal(tool.name, "subagent_callback");
   assert.ok(tool.label.trim().length > 0, "the host renders this label");
   assert.ok(tool.description.trim().length > 0, "the model decides when to call from this description");
-  assert.deepEqual(Object.keys(schema.properties ?? {}).sort(), ["question", "timeoutMs"]);
-  assert.deepEqual([...(schema.required ?? [])], ["question"], "only question is required; the timeout has a default");
-  assert.equal(CALLBACK_DEFAULT_TIMEOUT_MS, 300_000);
+  assert.deepEqual(Object.keys(schema.properties ?? {}).sort(), ["action", "answer", "id", "question", "to"]);
+  assert.deepEqual([...(schema.required ?? [])], ["action"], "only action is required: the rest belong to one action or the other");
+  assert.equal("timeoutMs" in (schema.properties ?? {}), false, "the tool carries no timeout to configure");
+});
+
+// T11: an ask with no target in an injected copy goes to the session that
+// launched the run, and the call comes back with the question id at once: the
+// answer arrives later, as a message, so nothing here waits for it.
+test("subagent_callback: ask with no target opens the question on the launcher edge and returns its id at once", async () => {
+  const asked: string[] = [];
+  const tool = createSubagentCallbackTool({
+    launcher: {
+      ask: (question) => {
+        asked.push(question);
+        return "Q1001";
+      },
+      answer: async (questionId) => ({ kind: "unknown-question", questionId }),
+    },
+  });
+
+  const result = await within(1_000, tool.execute("call-ask", { action: "ask", question: "which branch?" }, undefined, undefined, ctx));
+
+  assert.equal(result.isError, undefined);
+  assert.match(textOf(result), /Q1001/);
+  assert.deepEqual(asked, ["which branch?"]);
+});
+
+// T12: a session that launched nothing has no caller to ask: the tool refuses
+// and names the way out — the `to` field with a direct child job id — rather
+// than opening a question nobody will ever see.
+test("subagent_callback: ask with no target in a top-level session is refused and names the target field", async () => {
+  const tool = createSubagentCallbackTool({
+    session: { answerChildQuestion: async (questionId) => ({ kind: "unknown-question", questionId }) },
+  });
+
+  const result = await tool.execute("call-ask-top", { action: "ask", question: "which branch?" }, undefined, undefined, ctx);
+
+  assert.equal(result.isError, true);
+  const text = textOf(result);
+  assert.match(text, /"to"/);
+  assert.match(text, /direct child job/);
+});
+
+// T13: in an injected copy the launcher edge is the first place an answer is
+// tried — that is the question the caller asked this run — and an id it holds
+// ends there: this session's own edge is never consulted.
+test("subagent_callback: answer tries the launcher edge first and reports the answer when that edge holds the id", async () => {
+  const launcherCalls: Array<[string, string]> = [];
+  let sessionCalls = 0;
+  const tool = createSubagentCallbackTool({
+    launcher: {
+      ask: () => "Q1001",
+      answer: async (questionId, answer) => {
+        launcherCalls.push([questionId, answer]);
+        return { kind: "answered", questionId };
+      },
+    },
+    session: {
+      answerChildQuestion: async (questionId) => {
+        sessionCalls += 1;
+        return { kind: "unknown-question", questionId };
+      },
+    },
+  });
+
+  const result = await tool.execute("call-answer", { action: "answer", id: "Q1001", answer: "after 18:00" }, undefined, undefined, ctx);
+
+  assert.equal(result.isError, undefined);
+  assert.match(textOf(result), /Q1001/);
+  assert.deepEqual(launcherCalls, [["Q1001", "after 18:00"]]);
+  assert.equal(sessionCalls, 0, "the launcher holds the id, so this session's own edge is never asked");
+});
+
+// T14: the same call also answers a question a child of THIS session asked,
+// and the injected copy cannot tell the two apart beforehand: an id the
+// launcher does not hold falls through to this session's own edge, in that
+// order, and the second edge gets it.
+test("subagent_callback: answer falls through to this session's own edge when the launcher answers unknown-question", async () => {
+  const calls: string[] = [];
+  const tool = createSubagentCallbackTool({
+    launcher: {
+      ask: () => "Q1001",
+      answer: async (questionId) => {
+        calls.push(`launcher:${questionId}`);
+        return { kind: "unknown-question", questionId };
+      },
+    },
+    session: {
+      answerChildQuestion: async (questionId) => {
+        calls.push(`session:${questionId}`);
+        return { kind: "answered", questionId };
+      },
+    },
+  });
+
+  const result = await tool.execute("call-answer-fall", { action: "answer", id: "Q1002", answer: "yes" }, undefined, undefined, ctx);
+
+  assert.equal(result.isError, undefined);
+  assert.match(textOf(result), /Q1002/);
+  assert.deepEqual(calls, ["launcher:Q1002", "session:Q1002"]);
+});
+
+// T15: an id no edge knows is a refusal with the id in it and the reason it
+// cannot resolve — a question id lives in the session it was asked in, so a
+// wrong or foreign id is never silently swallowed.
+test("subagent_callback: answer with an id neither edge knows is an explicit error naming the id", async () => {
+  const tool = createSubagentCallbackTool({
+    launcher: {
+      ask: () => "Q1001",
+      answer: async (questionId) => ({ kind: "unknown-question", questionId }),
+    },
+    session: { answerChildQuestion: async (questionId) => ({ kind: "unknown-question", questionId }) },
+  });
+
+  const result = await tool.execute("call-answer-unknown", { action: "answer", id: "Q9999", answer: "yes" }, undefined, undefined, ctx);
+
+  assert.equal(result.isError, true);
+  const text = textOf(result);
+  assert.match(text, /Q9999/);
+  assert.match(text, /only resolves in the session it was asked in/);
+});
+
+// T16: a question that already closed refuses the answer with its own reason.
+// The edge hands the closure over as the error text, so the model reads which
+// question it tried to answer and why no answer can reach it any more.
+test("subagent_callback: an answer to an already closed question is an explicit error naming the closure", async () => {
+  const tool = createSubagentCallbackTool({
+    session: {
+      answerChildQuestion: async (questionId) => ({
+        kind: "rejected",
+        questionId,
+        error: `question ${questionId} is closed: its job was cancelled before it was answered.`,
+      }),
+    },
+  });
+
+  const result = await tool.execute("call-answer-closed", { action: "answer", id: "Q1001", answer: "yes" }, undefined, undefined, ctx);
+
+  assert.equal(result.isError, true);
+  const text = textOf(result);
+  assert.match(text, /Q1001/);
+  assert.match(text, /cancelled before it was answered/);
+});
+
+// T17: the other half of the validation contract, and the half a model
+// actually hits: the schema rejects these before the body runs, and the body
+// rejects them on its own too — a tool whose only guard were the schema would
+// open a question with nothing in it, or answer with an empty id, the moment a
+// host skipped that validation. None of them reaches an edge.
+test("subagent_callback: a malformed call is refused before any edge is called", async () => {
+  let edgeCalls = 0;
+  const tool = createSubagentCallbackTool({
+    launcher: {
+      ask: () => {
+        edgeCalls += 1;
+        return "Q1001";
+      },
+      answer: async (questionId) => {
+        edgeCalls += 1;
+        return { kind: "unknown-question", questionId };
+      },
+    },
+    session: {
+      answerChildQuestion: async (questionId) => {
+        edgeCalls += 1;
+        return { kind: "unknown-question", questionId };
+      },
+    },
+  });
+
+  const malformed: unknown[] = [
+    { action: "cancel" },
+    { action: "ask", question: "   " },
+    { action: "answer", answer: "yes" },
+    { action: "answer", id: "Q1001" },
+    { action: "ask", question: "which branch?", to: 42 },
+  ];
+  for (const params of malformed) {
+    const result = await tool.execute("call-malformed", params as never, undefined, undefined, ctx);
+    assert.equal(result.isError, true, `expected an error for ${JSON.stringify(params)}`);
+  }
+  assert.equal(edgeCalls, 0, "a malformed call never opens or answers a question");
 });
 
 // resolveChildTools reads exactly two fields of an agent, so everything else is
@@ -300,27 +342,4 @@ test("resolveChildTools: the excluded names carry exactly the job tool the child
   const maySpawn = resolveChildTools(agentWith({}), false);
   assert.equal(maySpawn.grantJobTool, true);
   assert.deepEqual(maySpawn.excludeToolNames, []);
-});
-
-// The other half of the validation contract, and the half a model actually hits:
-// the schema typebox rejects these shapes before the tool body runs, so what
-// these cases pin is that the body rejects them on its own too — a tool whose
-// only guard is the schema would ask the parent a question about a number, or
-// wait a fraction of a millisecond, the moment a host skipped that validation.
-// None of them opens a question: a bad call never reaches the channel.
-test("subagent_callback: a non-integer timeout, a timeout above the ceiling, and a non-string question are rejected before anything is asked", async () => {
-  const fake = controllableChannel();
-  const tool = createSubagentCallbackTool(fake.channel);
-
-  const fractional = await within(1_000, tool.execute("call-7a", { question: "which branch?", timeoutMs: 1.5 }, undefined, undefined, ctx));
-  const tooLong = await within(1_000, tool.execute("call-7b", { question: "which branch?", timeoutMs: 86_400_001 }, undefined, undefined, ctx));
-  const numeric = await within(1_000, tool.execute("call-7c", { question: 42 as unknown as string }, undefined, undefined, ctx));
-
-  assert.equal(fractional.isError, true);
-  assert.match(textOf(fractional), /timeoutMs/);
-  assert.equal(tooLong.isError, true);
-  assert.match(textOf(tooLong), /timeoutMs/);
-  assert.equal(numeric.isError, true);
-  assert.match(textOf(numeric), /question/);
-  assert.deepEqual(fake.questions, []);
 });

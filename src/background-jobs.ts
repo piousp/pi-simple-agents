@@ -1,4 +1,5 @@
 import { createProgressTracker, initialTaskProgress, type ProgressTracker, type TaskProgress } from "./progress.ts";
+import { buildAnswerMessage } from "./job-messages.ts";
 import { createTranscriptSink, type TranscriptSink, type TranscriptState } from "./transcript.ts";
 import { toErrorMessage, WARN_PREFIX } from "./warn.ts";
 import type { AgentRunResult } from "./run.ts";
@@ -103,22 +104,20 @@ export interface SettledQuestion {
   readonly outcome: "answered" | "cancelled" | "closed";
 }
 
-// How a callback question ended: someone answered it with a message, or it was
-// cancelled (its job was cancelled or settled) before anyone answered.
-export type CallbackSettlement =
-  | { readonly status: "answered"; readonly answer: string }
-  | { readonly status: "cancelled" };
+// How one answer attempt went: the question took the answer, no question of
+// this session carried the id, or the question is already closed and the
+// outcome the record holds for it is what the caller has to be told.
+export type ChannelAnswerResult =
+  | { readonly kind: "answered"; readonly questionId: string }
+  | { readonly kind: "unknown-question"; readonly questionId: string }
+  | { readonly kind: "closed"; readonly questionId: string; readonly outcome: SettledQuestion["outcome"] };
 
-// The handle one question hands back. `settled` resolves exactly once, with an
-// answer or a cancel; `close` withdraws the question from the registry.
-export type CallbackAskResult =
-  | { readonly ok: true; readonly settled: Promise<CallbackSettlement>; readonly close: () => void }
-  | { readonly ok: false };
-
-// Per-job channel a waiting tool asks through. One question at a time, so the
-// answer the parent sends can never be ambiguous.
+// Per-job channel a run asks and answers through. The child asks through it and
+// the question id comes back at once; the child answers a question its caller
+// asked it by id.
 export interface CallbackChannel {
-  ask(question: string): CallbackAskResult;
+  ask(question: string): string;
+  answer(questionId: string, answer: string): ChannelAnswerResult;
 }
 
 export type JobRun = (io: { signal: AbortSignal; tracker: ProgressTracker; transcript: TranscriptSink; live: LiveSessionSink; callback: CallbackChannel }) => Promise<AgentRunResult>;
@@ -157,6 +156,13 @@ export type CancelResult =
 export interface LiveSessionApi {
   steer(message: string): Promise<"queued" | "handled">;
   followUp(message: string): Promise<"queued" | "handled">;
+  /** Delivers a package custom message (a question, an answer, a closure
+      notice) into the session's conversation, with the delivery options the
+      message builder chose. */
+  sendCustomMessage(
+    message: { customType: string; content: string; display: boolean; details?: unknown },
+    options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" },
+  ): Promise<void>;
 }
 
 // Per-job live-session sink, built in start() and handed to the run io. `set`
@@ -180,9 +186,14 @@ export type InjectResult =
   | { readonly kind: "not-running"; readonly job: JobSnapshot }
   | { readonly kind: "cancelling"; readonly job: JobSnapshot }
   | { readonly kind: "not-live"; readonly job: JobSnapshot }
-  | { readonly kind: "answered"; readonly job: JobSnapshot }
   | { readonly kind: "failed"; readonly job: JobSnapshot; readonly error: string }
   | { readonly kind: "injected"; readonly job: JobSnapshot; readonly disposition: "queued" | "handled" };
+
+export type AnswerQuestionResult =
+  | { readonly kind: "answered"; readonly job: JobSnapshot; readonly questionId: string }
+  | { readonly kind: "unknown-question"; readonly questionId: string }
+  | { readonly kind: "closed"; readonly job: JobSnapshot; readonly questionId: string; readonly outcome: SettledQuestion["outcome"] }
+  | { readonly kind: "failed"; readonly job: JobSnapshot; readonly questionId: string; readonly error: string };
 
 export interface JobRegistry {
   start(input: { runId: string; task: JobTask; run: JobRun; sessionFile?: string }): JobSnapshot;
@@ -191,6 +202,9 @@ export interface JobRegistry {
   /** Transcript snapshot of the job with the given id, or undefined when unknown (also for ids pruned by maxRecent) — same semantics as `get`. */
   getTranscript(id: string): TranscriptState | undefined;
   cancel(id: string): CancelResult;
+  /** Answers a question a job's child asked, by the id the registry minted
+      for it: the answer is delivered into the child's live session. */
+  answerQuestion(questionId: string, answer: string): Promise<AnswerQuestionResult>;
   /** Injects a steering message into a running job's live session (see InjectResult for the guard chain). */
   steer(id: string, message: string): Promise<InjectResult>;
   /** Queues a follow-up message into a running job's live session — the job settles only after it is processed. */
@@ -214,13 +228,10 @@ export function isActive(state: JobState): boolean {
   return !isSettled(state);
 }
 
-// The question a job is waiting on: the parent's next steer/followUp is its
-// answer. The record drops the entry the moment it settles, so the promise can
-// never resolve twice. The snapshot half of it is JobQuestionPending; the
-// resolver is the record's own and never leaves this module.
-interface PendingQuestion extends JobQuestionPending {
-  readonly resolve: (settlement: CallbackSettlement) => void;
-}
+// The question a job is waiting on, as the record holds it. The snapshot half
+// of it is JobQuestionPending, and the id is its whole identity: an answer, a
+// cancel or a close is matched against that id, never against a position.
+type PendingQuestion = JobQuestionPending;
 
 interface JobRecord {
   id: string;
@@ -353,28 +364,24 @@ export function createJobRegistry(deps: JobRegistryDeps): JobRegistry {
     }
   }
 
-  // Resolves a job's open question exactly once and drops it from the record:
-  // a second settle, a late close or a cancel arriving afterwards finds
-  // nothing to do. No onChange here — the caller's own transition emits once.
-  function settleQuestion(record: JobRecord, pending: PendingQuestion, settlement: CallbackSettlement): void {
+  // Closes a job's open question under its own outcome and drops it from the
+  // record: a second close or a late answer arriving afterwards finds nothing
+  // to do. No onChange here — the caller's own transition emits once.
+  function settleQuestion(record: JobRecord, pending: PendingQuestion, outcome: SettledQuestion["outcome"]): void {
     const index = record.pending.indexOf(pending);
     if (index === -1) return;
     record.pending.splice(index, 1);
-    // Recorded before the promise resolves, under the id of the question being
-    // settled: a consumer that wakes on the settlement already reads the
-    // snapshot that explains it. A cancel is not an answer, so it leaves the
-    // lifetime counter alone while still getting its own entry here.
-    record.settled.push({
-      id: pending.id,
-      outcome: settlement.status === "answered" ? "answered" : "cancelled",
-    });
-    if (settlement.status === "answered") record.answered += 1;
-    pending.resolve(settlement);
+    // Recorded under the id of the question being closed: a consumer reading
+    // the snapshot that explains the ending already finds it here. Only an
+    // answer moves the lifetime counter; a cancel and a close are not answers.
+    record.settled.push({ id: pending.id, outcome });
+    if (outcome === "answered") record.answered += 1;
   }
 
-  // Every open question of a job that is going away, released in one pass.
-  function settleOpenQuestions(record: JobRecord): void {
-    for (const pending of [...record.pending]) settleQuestion(record, pending, { status: "cancelled" });
+  // Every open question of a job that is going away, closed in one pass under
+  // the outcome that job's own transition gives them.
+  function settleOpenQuestions(record: JobRecord, outcome: SettledQuestion["outcome"]): void {
+    for (const pending of [...record.pending]) settleQuestion(record, pending, outcome);
   }
 
   function finalizeSettle(record: JobRecord, state: Extract<JobState, { settledAt: number }>): void {
@@ -385,8 +392,8 @@ export function createJobRegistry(deps: JobRegistryDeps): JobRegistry {
     // guarded on isActive for the same reason).
     record.live = null;
     // Same belt-and-braces for an open question: a job that settles still
-    // waiting on an answer would leave `settled` unresolved forever.
-    settleOpenQuestions(record);
+    // waiting on an answer would leave nothing behind to explain its ending.
+    settleOpenQuestions(record, "closed");
     // `whenIdle()` waiters must be released on every settle, closed or not —
     // only the onSettled/onChange *notifications* are suppressed post-shutdown
     // (emitChange already no-ops internally when closed). A whenIdle() caller
@@ -405,46 +412,24 @@ export function createJobRegistry(deps: JobRegistryDeps): JobRegistry {
     releaseIdleWaitersIfDone();
   }
 
-  // Per-job callback channel the run io hands to whatever has to wait for the
-  // parent (the callback tool, wired in a later step). The resolver lives on
-  // the record so an answer, a cancel or the settle can resolve it.
+  // Per-job callback channel the run io hands to the tool injected into the
+  // child: the child asks through it and answers the caller's question by id.
   function createCallbackChannel(record: JobRecord): CallbackChannel {
     return {
       ask: (question) => {
-        // One question at a time: with one already open the answer the parent
-        // sends could only be ambiguous, so the ask is refused and the open
-        // question keeps waiting.
-        if (record.pending.length > 0) return { ok: false };
-        let resolve!: (settlement: CallbackSettlement) => void;
-        const settled = new Promise<CallbackSettlement>((res) => { resolve = res; });
         const pending: PendingQuestion = {
           id: mintQuestionId(),
           question,
           askedAt: deps.now(),
           direction: "from-child",
-          resolve,
         };
         record.pending.push(pending);
         record.asked += 1;
         emitChange();
         notifyQuestion(record, pending);
-        return {
-          ok: true,
-          settled,
-          // Withdraws this question, by identity: a close arriving after the
-          // question settled belongs to that past question and must never
-          // clear a newer one the job has opened since — nor restate one that
-          // already has its outcome as "closed". The identity check is the
-          // whole guard, so this is the only place "closed" is written.
-          close: () => {
-            const index = record.pending.indexOf(pending);
-            if (index === -1) return;
-            record.pending.splice(index, 1);
-            record.settled.push({ id: pending.id, outcome: "closed" });
-            emitChange();
-          },
-        };
+        return pending.id;
       },
+      answer: (questionId) => ({ kind: "unknown-question", questionId }),
     };
   }
 
@@ -529,9 +514,9 @@ export function createJobRegistry(deps: JobRegistryDeps): JobRegistry {
     if (record.state.status === "running") {
       record.state = { status: "cancelling", reason: "user" };
       record.controller.abort();
-      // The question dies with the run: settling it as cancelled ends the
-      // child's wait, where leaving it open would block that wait forever.
-      settleOpenQuestions(record);
+      // The question dies with the run: closing it under this job's own
+      // outcome leaves nothing open on a job nobody can answer any more.
+      settleOpenQuestions(record, "cancelled");
       emitChange();
     }
     return { kind: "cancelling", job: toSnapshot(record) };
@@ -539,29 +524,19 @@ export function createJobRegistry(deps: JobRegistryDeps): JobRegistry {
 
   // Shared body of steer/followUp. Guard order mirrors cancel(): unknown id,
   // then settled (nothing running to message), then cancelling (the abort is
-  // already in flight), then an open callback question — whose message is that
-  // question's answer, not a live injection — then running-but-no-live-session
-  // (the pre-prompt startup window, or the teardown window after the prompt
-  // resolved but before the run's promise settled — onSessionGone fires before
-  // dispose, so a message racing that window lands here, never on a disposing
-  // session). Only then is the live session's own method called; its
-  // rejection (e.g. steering an already-aborting session) surfaces as
-  // "failed" instead of throwing at the caller.
+  // already in flight), then running-but-no-live-session (the pre-prompt
+  // startup window, or the teardown window after the prompt resolved but before
+  // the run's promise settled — onSessionGone fires before dispose, so a message
+  // racing that window lands here, never on a disposing session). Only then is
+  // the live session's own method called; its rejection (e.g. steering an
+  // already-aborting session) surfaces as "failed" instead of throwing at the
+  // caller. An open question is untouched either way: answering one is the
+  // subagent_callback tool's job, by the question's id.
   async function inject(id: string, which: InjectKind, message: string): Promise<InjectResult> {
     const record = jobs.get(id);
     if (!record) return { kind: "not-found", id };
     if (!isActive(record.state)) return { kind: "not-running", job: toSnapshot(record) };
     if (record.state.status === "cancelling") return { kind: "cancelling", job: toSnapshot(record) };
-    // A job waiting on a question takes the message as the answer instead of
-    // an injection: the parent is replying to what it was asked, so the live
-    // session is left alone and nothing is queued — followUp included, which is
-    // why this sits before its run-extending path.
-    const openQuestion = record.pending[0];
-    if (openQuestion !== undefined) {
-      settleQuestion(record, openQuestion, { status: "answered", answer: message });
-      emitChange();
-      return { kind: "answered", job: toSnapshot(record) };
-    }
     const api = record.live;
     if (!api) return { kind: "not-live", job: toSnapshot(record) };
     try {
@@ -580,6 +555,41 @@ export function createJobRegistry(deps: JobRegistryDeps): JobRegistry {
     return inject(id, "followUp", message);
   }
 
+  // Answers a question one of this registry's jobs opened, by the id the
+  // registry minted for it: the id is the whole lookup, so a question of any
+  // job of this session is reached without naming the job, and a question of
+  // another session is simply unknown here. The answer is delivered into the
+  // child's live session before the question is recorded, so a delivery that
+  // fails leaves the question open to be answered again.
+  async function answerQuestion(questionId: string, answer: string): Promise<AnswerQuestionResult> {
+    for (const record of jobs.values()) {
+      const pending = record.pending.find((open) => open.id === questionId);
+      if (pending === undefined) continue;
+      const job = toSnapshot(record);
+      const api = record.live;
+      if (!api) {
+        return { kind: "failed", job, questionId, error: "the job has no live session to deliver the answer to." };
+      }
+      try {
+        const { message, options } = buildAnswerMessage(job, pending, answer);
+        await api.sendCustomMessage(message, options);
+      } catch (err) {
+        return { kind: "failed", job, questionId, error: toErrorMessage(err) };
+      }
+      settleQuestion(record, pending, "answered");
+      emitChange();
+      return { kind: "answered", job: toSnapshot(record), questionId };
+    }
+    // An id this registry minted and already closed: the answer arrived too
+    // late, and the outcome the record kept for that id is why.
+    for (const record of jobs.values()) {
+      const settled = record.settled.find((entry) => entry.id === questionId);
+      if (settled === undefined) continue;
+      return { kind: "closed", job: toSnapshot(record), questionId, outcome: settled.outcome };
+    }
+    return { kind: "unknown-question", questionId };
+  }
+
   function cancelAll(): void {
     // Only a running->cancelling transition is a real change; re-processing a
     // job that's already cancelling (e.g. shutdown() called twice, or the
@@ -596,7 +606,7 @@ export function createJobRegistry(deps: JobRegistryDeps): JobRegistry {
       // now, so it is released as cancelled even on an already-cancelling job
       // (its channel may have asked after the transition).
       if (record.pending.length > 0) {
-        settleOpenQuestions(record);
+        settleOpenQuestions(record, "cancelled");
         changed = true;
       }
     }
@@ -630,7 +640,7 @@ export function createJobRegistry(deps: JobRegistryDeps): JobRegistry {
     return record ? record.transcript.snapshot() : undefined;
   }
 
-  return { start, get, getTranscript, cancel, steer, followUp, cancelAll, shutdown, list, hasRunning, whenIdle, clearFinished };
+  return { start, get, getTranscript, cancel, answerQuestion, steer, followUp, cancelAll, shutdown, list, hasRunning, whenIdle, clearFinished };
 }
 
 /**

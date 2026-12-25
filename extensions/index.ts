@@ -7,6 +7,7 @@ import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { createAgentRegistry, type AgentRegistryPaths } from "../src/agent-registry.ts";
 import { MAX_TIMEOUT_MS, type RunAgentViaSdkOptions } from "../src/run.ts";
 import { SUBAGENT_TOOL_NAME, SUBAGENT_JOB_TOOL_NAME } from "../src/extension-binding.ts";
+import { answerOutcomeOfRegistry, createSubagentCallbackTool } from "../src/callback-tool.ts";
 import { errorToolResult } from "../src/format-results.ts";
 import { createRenderSubagentCall, renderSubagentResult, renderSubagentResultMessage, createRenderSubagentQuestionMessage, type GetAgents } from "../src/render-extensions.ts";
 import { runSingleTask, RUN_INDEX } from "../src/task-runner.ts";
@@ -912,6 +913,18 @@ export default async function (
       return { content: [{ type: "text" as const, text }], details: { action, id } };
     },
   });
+
+  // The unified question tool. Every session registers its own copy with its
+  // own session edge, so a session answers the questions its own children
+  // asked, by the id each question message carries. The copy injected into a
+  // subagent carries the edge to the session that launched it instead (see
+  // src/task-runner.ts).
+  pi.registerTool(createSubagentCallbackTool({
+    session: {
+      answerChildQuestion: async (questionId, answer) =>
+        answerOutcomeOfRegistry(await jobs.answerQuestion(questionId, answer)),
+    },
+  }));
 
   pi.registerMessageRenderer(SUBAGENT_RESULT_MESSAGE_TYPE, renderSubagentResultMessage);
   // The question message is its own custom type, so it needs its own renderer:

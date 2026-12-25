@@ -4,6 +4,8 @@
 
 - New: question ids come from one counter shared by the whole process, `Q1001` and up, so one id names exactly one question even when two are asked in the same millisecond.
 - New: a job's callback block lists every question open on it with its own id and direction, and records each closed question's own outcome by id, so more than one question can be open on a job at a time.
+- Breaking: `subagent_callback` is the one question tool and neither direction blocks. `action: "ask"` returns the question id at once and the answer arrives later as a message in the asker's session; `timeoutMs` is gone.
+- Behavior change: `subagent_job` `steer` and `followUp` against a job with an open question inject into the live session and leave the question open. They are interventions again, and the `answered` outcome they used to report is gone.
 
 ## 1.9.0
 

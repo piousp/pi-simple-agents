@@ -1,86 +1,207 @@
 import { Type } from "typebox";
-import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import type { CallbackChannel } from "./background-jobs.ts";
+import type { AgentToolResult, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { AnswerQuestionResult, ChannelAnswerResult } from "./background-jobs.ts";
 import { SUBAGENT_CALLBACK_TOOL_NAME } from "./extension-binding.ts";
 import { errorToolResult } from "./format-results.ts";
-import { awaitAtMost, MAX_TIMEOUT_MS } from "./run.ts";
-import { toErrorMessage } from "./warn.ts";
+import { jobNotFoundText } from "./job-view.ts";
+import { isNotBlank } from "./overrides.ts";
+import type { ValidationResult } from "./validate.ts";
 
 export { SUBAGENT_CALLBACK_TOOL_NAME };
 
-export const CALLBACK_DEFAULT_TIMEOUT_MS = 300_000;
+// What one edge reports about an answer attempt: the question took the answer,
+// no question of that session carries the id, or the question refused it
+// (already closed, or its own delivery failed) with the reason to show.
+export type AnswerOutcome =
+  | { readonly kind: "answered"; readonly questionId: string }
+  | { readonly kind: "unknown-question"; readonly questionId: string }
+  | { readonly kind: "rejected"; readonly questionId: string; readonly error: string };
 
-function answerResult(answer: string) {
-  return { content: [{ type: "text" as const, text: answer }], details: {} };
+// The edge to the session this tool belongs to: the questions this session's
+// own jobs' children asked, answered by the id the registry minted for each.
+export interface SessionQuestionEdge {
+  answerChildQuestion(questionId: string, answer: string): Promise<AnswerOutcome>;
 }
 
-function invalidParams(question: unknown, timeoutMs: unknown): string | undefined {
-  if (typeof question !== "string" || question.trim().length === 0) {
-    return "question must be a non-empty string: the parent has nothing to answer otherwise.";
-  }
-  const timeoutOk =
-    timeoutMs === undefined ||
-    (typeof timeoutMs === "number" && Number.isInteger(timeoutMs) && timeoutMs >= 1 && timeoutMs <= MAX_TIMEOUT_MS);
-  if (!timeoutOk) {
-    return `timeoutMs must be an integer between 1 and ${MAX_TIMEOUT_MS} ms; got ${String(timeoutMs)}.`;
-  }
-  return undefined;
+// The edge to the session that launched this run: the child asks and answers
+// through the per-job channel its own job handed to the run.
+export interface LauncherQuestionEdge {
+  ask(question: string): string;
+  answer(questionId: string, answer: string): Promise<AnswerOutcome>;
 }
 
-export function createSubagentCallbackTool(channel: CallbackChannel): ToolDefinition {
+// The two edges the one tool body is parameterized by. A session registers the
+// tool with its own edge; the copy injected into a subagent carries the edge
+// to the session that launched it.
+export interface CallbackToolHost {
+  readonly session?: SessionQuestionEdge;
+  readonly launcher?: LauncherQuestionEdge;
+}
+
+export type CallbackParams =
+  | { readonly action: "ask"; readonly question: string; readonly to?: string }
+  | { readonly action: "answer"; readonly id: string; readonly answer: string };
+
+export const SubagentCallbackParams = Type.Object({
+  action: Type.Union([Type.Literal("ask"), Type.Literal("answer")], {
+    description:
+      'Which half of the cycle this call is: "ask" opens a question and returns its id at once, "answer" answers an open question by id.',
+  }),
+  to: Type.Optional(Type.String({
+    description: 'The job id of the direct child to ask. Required for "ask" from a top-level session; unused by "answer".',
+  })),
+  question: Type.Optional(Type.String({
+    description: 'The question for "ask". It is sent whole: put every point you need into one message.',
+  })),
+  id: Type.Optional(Type.String({
+    description: 'The question id to answer, exactly as the question message carried it (e.g. "Q1001"). Required for "answer".',
+  })),
+  answer: Type.Optional(Type.String({
+    description: 'The answer for "answer", delivered verbatim to whoever asked. Required for "answer".',
+  })),
+});
+
+// Raw-params validator for subagent_callback, shaped like validateSubagentParams
+// (src/validate.ts): execute() receives whatever the model reported, so each
+// action's own fields are narrowed here and a call naming neither action is
+// refused. Structural problems only — an unknown id or a closed question is a
+// normal result the edges answer.
+export function validateCallbackParams(raw: unknown): ValidationResult<CallbackParams> {
+  if (typeof raw !== "object" || raw === null) {
+    return { ok: false, error: 'Provide an object with an "action" of "ask" or "answer".' };
+  }
+  const fields = raw as Record<string, unknown>;
+  if (fields.action === "ask") {
+    if (!isNotBlank(fields.question)) {
+      return { ok: false, error: '"question" must be a non-blank string: the agent being asked has nothing to answer otherwise.' };
+    }
+    if (fields.to !== undefined && !isNotBlank(fields.to)) {
+      return { ok: false, error: '"to" must be the job id of a direct child job.' };
+    }
+    return {
+      ok: true,
+      value: {
+        action: "ask",
+        question: fields.question,
+        ...(fields.to === undefined ? {} : { to: fields.to }),
+      },
+    };
+  }
+  if (fields.action === "answer") {
+    if (!isNotBlank(fields.id)) {
+      return { ok: false, error: '"id" must be the question id to answer, exactly as the question message carried it.' };
+    }
+    if (!isNotBlank(fields.answer)) {
+      return { ok: false, error: '"answer" must be a non-blank string: an empty answer says nothing to whoever asked.' };
+    }
+    return { ok: true, value: { action: "answer", id: fields.id, answer: fields.answer } };
+  }
+  return { ok: false, error: `Unknown action ${JSON.stringify(fields.action)} \u2014 expected "ask" or "answer".` };
+}
+
+// One wording for a question an answer arrived too late for, shared by the
+// channel edge (the registry's own outcome) and the tool's error result.
+export function closedQuestionError(questionId: string, outcome: "answered" | "cancelled" | "closed"): string {
+  const why = outcome === "answered"
+    ? "it was already answered"
+    : outcome === "cancelled"
+      ? "its job was cancelled before it was answered"
+      : "it closed without an answer";
+  return `question ${questionId} is closed: ${why}.`;
+}
+
+export function answerOutcomeOfChannel(result: ChannelAnswerResult): AnswerOutcome {
+  if (result.kind === "answered") return { kind: "answered", questionId: result.questionId };
+  if (result.kind === "unknown-question") return { kind: "unknown-question", questionId: result.questionId };
+  return { kind: "rejected", questionId: result.questionId, error: closedQuestionError(result.questionId, result.outcome) };
+}
+
+// The same three outcomes from the registry's own answer path (the session
+// edge): a closed question and an undeliverable answer are both refusals, and
+// each says why in its own words.
+export function answerOutcomeOfRegistry(result: AnswerQuestionResult): AnswerOutcome {
+  if (result.kind === "answered") return { kind: "answered", questionId: result.questionId };
+  if (result.kind === "unknown-question") return { kind: "unknown-question", questionId: result.questionId };
+  if (result.kind === "closed") {
+    return { kind: "rejected", questionId: result.questionId, error: closedQuestionError(result.questionId, result.outcome) };
+  }
+  return { kind: "rejected", questionId: result.questionId, error: `the answer could not be delivered: ${result.error}` };
+}
+
+// The one result shape an ask has: the id the question was opened under, which
+// is what the later answer message will name.
+function askedResult(questionId: string): AgentToolResult<unknown> {
+  return {
+    content: [{ type: "text", text: `Asked question ${questionId}. The answer arrives later, as a message in this session.` }],
+    details: { questionId },
+  };
+}
+
+async function askQuestion(
+  host: CallbackToolHost,
+  params: { question: string; to?: string },
+): Promise<AgentToolResult<unknown>> {
+  // A target names a job of this session, and nothing routes a question to a
+  // child: the refusal comes before anything is asked, so no question is
+  // opened that no one can receive.
+  if (params.to !== undefined) return errorToolResult(jobNotFoundText(params.to));
+  const launcher = host.launcher;
+  if (launcher === undefined) {
+    return errorToolResult(
+      'this session has no caller to ask: pass the job id of a direct child job in "to".',
+    );
+  }
+  return askedResult(launcher.ask(params.question));
+}
+
+function answeredResult(questionId: string): AgentToolResult<unknown> {
+  return {
+    content: [{ type: "text", text: `Answered question ${questionId}. The answer is on its way to whoever asked it.` }],
+    details: { questionId },
+  };
+}
+
+async function answerQuestion(
+  host: CallbackToolHost,
+  params: { id: string; answer: string },
+): Promise<AgentToolResult<unknown>> {
+  const launcher = host.launcher;
+  if (launcher !== undefined) {
+    const viaLauncher = await launcher.answer(params.id, params.answer);
+    if (viaLauncher.kind === "answered") return answeredResult(viaLauncher.questionId);
+    if (viaLauncher.kind === "rejected") return errorToolResult(viaLauncher.error);
+  }
+  const session = host.session;
+  if (session !== undefined) {
+    const viaSession = await session.answerChildQuestion(params.id, params.answer);
+    if (viaSession.kind === "answered") return answeredResult(viaSession.questionId);
+    if (viaSession.kind === "rejected") return errorToolResult(viaSession.error);
+  }
+  return errorToolResult(
+    `no open question with id ${params.id} in this session or the session that launched it: an id only resolves in the session it was asked in.`,
+  );
+}
+
+// The unified question tool. Its body is parameterized by the two host edges
+// rather than by a direction: which session it reaches is what the session
+// that called it decides, never a parameter of the call.
+export function createSubagentCallbackTool(host: CallbackToolHost): ToolDefinition {
   return {
     name: SUBAGENT_CALLBACK_TOOL_NAME,
     label: "Subagent callback",
     description:
-      "Ask the agent that launched this subagent a question and wait for its answer. " +
-      "Use it when a decision needs context or approval only the parent has, and the run cannot continue without it. " +
-      "One question at a time: while a question is unanswered, a second call is refused, so put every point you need into a single message instead of asking several. " +
-      "If nobody answers before the timeout, the call returns an error and no answer: decide on your own with what you have. " +
+      'Ask the agent that launched this subagent a question, or answer the one it asked you. ' +
+      '"ask" returns the question id at once: no call waits for an answer, which arrives later as a message in the asking session. ' +
+      '"answer" answers an open question by the id its message carried. ' +
+      "Every question carries a process-unique id, so several may be open at once: put every point you need into a single message, not several. " +
+      "An unanswered question closes when its job settles or is cancelled, or when the session that owns it ends; there is no timeout to wait out \u2014 decide on your own with what you have. " +
       "This tool is injected into every subagent session at startup, whether or not the agent's own tool list names it: treat it as part of the launch contract, not as an optional tool of your role.",
-    parameters: Type.Object({
-      question: Type.String({
-        description:
-          "The question for the agent that launched this subagent. It is sent whole; only one question can be waiting at a time.",
-      }),
-      timeoutMs: Type.Optional(
-        Type.Integer({
-          minimum: 1,
-          maximum: MAX_TIMEOUT_MS,
-          description: `How long to wait for the answer, in milliseconds (1-${MAX_TIMEOUT_MS}). Omit to wait ${CALLBACK_DEFAULT_TIMEOUT_MS} ms (5 minutes).`,
-        }),
-      ),
-    }),
-    execute: async (_toolCallId, params, signal) => {
-      const { question, timeoutMs: requested } = params as { question: string; timeoutMs?: number };
-      const invalid = invalidParams(question, requested);
-      if (invalid !== undefined) return errorToolResult(invalid);
-      const timeoutMs = requested ?? CALLBACK_DEFAULT_TIMEOUT_MS;
-      const ask = channel.ask(question);
-      if (!ask.ok) {
-        return errorToolResult(
-          "a question from this run is already waiting for an answer; another one cannot be opened until it is answered or expires.",
-        );
-      }
-      try {
-        const wait = await awaitAtMost(ask.settled, timeoutMs, signal);
-        // Narrowed from the settled side: AwaitResult's non-settled member
-        // carries its three outcomes as one union, which the compiler can only
-        // discriminate by testing the settled member positively.
-        if (wait.outcome !== "settled") {
-          if (wait.outcome === "timeout") {
-            return errorToolResult(`no answer within ${timeoutMs}ms; the question was withdrawn — decide on your own.`);
-          }
-          if (wait.outcome === "aborted") {
-            return errorToolResult("the wait was aborted before an answer arrived; decide on your own.");
-          }
-          return errorToolResult(`the wait failed: ${toErrorMessage(wait.error)}`);
-        }
-        const settlement = wait.value;
-        if (settlement.status === "answered") return answerResult(settlement.answer);
-        return errorToolResult("the run was cancelled while waiting for an answer");
-      } finally {
-        ask.close();
-      }
+    parameters: SubagentCallbackParams,
+    execute: async (_toolCallId, rawParams) => {
+      const parsed = validateCallbackParams(rawParams);
+      if (!parsed.ok) return errorToolResult(parsed.error);
+      if (parsed.value.action === "ask") return askQuestion(host, parsed.value);
+      return answerQuestion(host, parsed.value);
     },
   };
 }

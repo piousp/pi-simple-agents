@@ -5,7 +5,7 @@ import type { AgentConfig } from "./agents.ts";
 import { applyInvocationOverride } from "./agents.ts";
 import type { CallbackChannel } from "./background-jobs.ts";
 import { createSubagentBudgetTool } from "./budget.ts";
-import { createSubagentCallbackTool } from "./callback-tool.ts";
+import { createSubagentCallbackTool, answerOutcomeOfChannel, type LauncherQuestionEdge } from "./callback-tool.ts";
 import { resolveChildTools } from "./extension-binding.ts";
 import { runAgentViaSdk, type AgentRunResult, type RunAgentViaSdkOptions, type RunBudgetState } from "./run.ts";
 import type { ProgressTracker } from "./progress.ts";
@@ -102,6 +102,15 @@ function repairDanglingToolCalls(manager: { getEntries(): unknown[]; appendMessa
   }
 }
 
+// The injected tool's edge to the launching session: the per-job channel the
+// job handed to this run, shaped as the tool's launcher edge.
+function launcherEdgeOf(channel: CallbackChannel): LauncherQuestionEdge {
+  return {
+    ask: (question) => channel.ask(question),
+    answer: async (questionId, answer) => answerOutcomeOfChannel(channel.answer(questionId, answer)),
+  };
+}
+
 // Runs one task end-to-end: resource loader creation/reload, session manager
 // creation, the SDK run, and progress tracking teardown. The tracker (owned
 // by the background job that invoked this) receives tool-use progress (see
@@ -127,7 +136,9 @@ export async function runSingleTask(
   // and the allowlist merge both read absence as "no extras". A channel is not
   // enough on its own — the extras' verdict and the channel must both be there.
   const customTools = [
-    ...(extras.injectCallback && callbackChannel !== undefined ? [createSubagentCallbackTool(callbackChannel)] : []),
+    ...(extras.injectCallback && callbackChannel !== undefined
+      ? [createSubagentCallbackTool({ launcher: launcherEdgeOf(callbackChannel) })]
+      : []),
     ...(budgetState !== undefined ? [createSubagentBudgetTool(budgetState)] : []),
   ];
   const injectedTools = customTools.length > 0 ? customTools : undefined;

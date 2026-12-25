@@ -602,8 +602,7 @@ const INJECT_NOTHING_TO: Record<InjectKind, string> = {
 // Mirrors describeCancelResult for steer/followUp: warnings for every guard
 // the registry's inject() can stop at, info for a successful injection — the
 // SDK's "queued" (the model will receive it) vs "handled" (an extension
-// consumed it) disposition surfaced verbatim — and info for a message that
-// answered a job's open question instead of being injected.
+// consumed it) disposition surfaced verbatim.
 export function describeInjectResult(kind: InjectKind, result: InjectResult): { text: string; level: "info" | "warning" } {
   switch (result.kind) {
     case "not-found":
@@ -625,10 +624,6 @@ export function describeInjectResult(kind: InjectKind, result: InjectResult): { 
         text: `Failed to ${kind === "steer" ? "steer" : "follow up on"} job ${result.job.id}: ${result.error}`,
         level: "warning",
       };
-    case "answered":
-      // Both verbs share the wording: what happened is an answer to the job's
-      // question, and which verb carried it changes nothing for the user.
-      return { text: `Answered job ${result.job.id}'s pending question.`, level: "info" };
     case "injected":
       if (kind === "steer") {
         return {

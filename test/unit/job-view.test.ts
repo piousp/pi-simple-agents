@@ -491,18 +491,6 @@ test("describeInjectResult: injected surfaces the SDK disposition verbatim per v
   );
 });
 
-test("describeInjectResult: answered says the job's pending question was answered, as info, for both verbs", () => {
-  const job = runningJob();
-  assert.deepEqual(
-    describeInjectResult("steer", { kind: "answered", job }),
-    { text: "Answered job S1003's pending question.", level: "info" },
-  );
-  assert.deepEqual(
-    describeInjectResult("followUp", { kind: "answered", job }),
-    { text: "Answered job S1003's pending question.", level: "info" },
-  );
-});
-
 // --- widget: activity word in the running line ---
 
 function jobWithProgress(progressOverrides: Record<string, unknown> = {}, overrides: Partial<JobSnapshot> = {}): JobNode {
