@@ -10,6 +10,7 @@
 - New: an unanswered question closes when its job settles or is cancelled, or when the session that owns it ends, and the asker is told in its own session why it closed. There is no timeout to configure.
 - New: a child asks its own direct children through the `subagent_callback` tool its own session registers, so grandchildren are reached transitively on the same contract.
 - Fix: `disallowedTools: subagent_callback` and `pi-simple-agents.disallowChildCallback` keep withholding the tool now that every session's extension registers it, excluding both the injected copy and the session-registered one.
+- Fix: the `subagent` and `subagent_job` descriptions say `subagent_callback` carries `action: "ask"` and `action: "answer"` in both directions, and that `steer` and `followUp` never answer a question.
 
 ## 1.9.0
 
