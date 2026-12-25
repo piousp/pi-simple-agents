@@ -59,6 +59,22 @@ test("SKILL.md documents answering a subagent's question with subagent_job and h
   assert.match(content, /disallowChildCallback/);
 });
 
+// A question travels both ways through one tool and never blocks. This skill is
+// where the model reads which action it calls, how the answer arrives, when the
+// question closes, and which two switches withhold the capability.
+test("SKILL.md documents the two-way subagent_callback contract, the non-blocking answer message, the closing rules and the two switches that withhold it", () => {
+  const content = fs.readFileSync(skillPath, "utf8");
+
+  assert.match(content, /## Answering a subagent's question/);
+  assert.match(content, /"action": "ask"/);
+  assert.match(content, /"action": "answer"/);
+  assert.match(content, /subagent-answer/);
+  assert.match(content, /subagent-question-closed/);
+  assert.match(content, /no timeout/i);
+  assert.match(content, /disallowedTools: subagent_callback/);
+  assert.match(content, /disallowChildCallback/);
+});
+
 test("SKILL.md documents the injected budget tool and that continue needs a settled run", () => {
   const content = fs.readFileSync(skillPath, "utf8");
 

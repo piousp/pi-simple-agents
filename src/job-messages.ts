@@ -2,8 +2,7 @@ import { formatRunResult } from "./format-results.ts";
 import { firstLine, truncate } from "./text-utils.ts";
 import { toAggregatedUsage, type AggregatedUsage } from "./usage.ts";
 import type { AgentRunResult } from "./run.ts";
-import type { JobCallback, JobSnapshot, JobTask, SettledJob } from "./background-jobs.ts";
-import { answerHint } from "./job-view.ts";
+import type { JobCallback, JobQuestionPending, JobSnapshot, JobTask, QuestionCloseReason, QuestionDirection, SettledJob } from "./background-jobs.ts";
 import type { InvocationOverride } from "./overrides.ts";
 
 // Pure assembly of a settled job's result shape — runId/run/usage,
@@ -197,19 +196,24 @@ export function buildJobCompletionMessage(job: SettledJob): { message: SubagentJ
 
 export const SUBAGENT_QUESTION_MESSAGE_TYPE = "subagent-question";
 
+// One text for every caller that has to say how to answer a question: this
+// module's own question messages and the status view in src/job-view.ts.
+export function answerHint(questionId: string): string {
+  return `Answer with the subagent_callback tool \u2014 action "answer", id ${questionId}.`;
+}
+
 export interface SubagentQuestionMessageDetails {
   jobId: string;
   runId: string;
   task: JobTask;
   question: string;
-  /** Identity of THIS question: the `askedAt` the registry stamped on
-      JobSnapshot.callback.pending when the child asked, so a renderer holding
-      only the persisted message can tell two questions of the same job apart.
-      Absent — not present-but-undefined — when the snapshot carried no pending
-      question, which is the presence rule `params` and `callback` follow too.
-      A renderer reads a missing key as "no identity to compare": a message
-      without it is rendered from the job alone, never guessed from totals. */
-  askedAt?: number;
+  /** Identity of THIS question: the id the registry minted for it, so a
+      renderer holding only the persisted message can tell two questions of the
+      same job apart. */
+  questionId: string;
+  /** Which way the question travels: from the job's child to its caller, or
+      from the caller to the job's child. */
+  direction: QuestionDirection;
 }
 
 export interface SubagentQuestionMessage {
@@ -219,50 +223,175 @@ export interface SubagentQuestionMessage {
   details: SubagentQuestionMessageDetails;
 }
 
+function questionDetails(job: JobSnapshot, pending: JobQuestionPending): SubagentQuestionMessageDetails {
+  return {
+    jobId: job.id,
+    runId: job.runId,
+    task: job.task,
+    question: pending.question,
+    questionId: pending.id,
+    direction: pending.direction,
+  };
+}
+
 // Builds the message injected into the parent's conversation when a job's child
 // opens a question (the registry's onQuestion hook, wired in
-// extensions/index.ts). Three parts, in order: which child is blocked, the
+// extensions/index.ts). Three parts, in order: which child is waiting, the
 // question verbatim (the coordinator must answer without scrolling back
 // through the job's transcript), and how to answer.
 //
 // The options are a fresh object per call for the same reason
 // DELIVERY_OPTIONS_BY_STATUS is copied in buildJobCompletionMessage: it is
 // handed to pi.sendMessage and belongs to the host from then on. triggerTurn
-// is the point of the message — a question nobody is woken for would just
-// expire — and followUp queues behind an in-flight turn instead of interrupting
-// it, exactly like the completion message.
+// is the point of the message — a question nobody is woken for would just sit
+// there unread — and steer lands it after the current tool calls and before
+// the next model call, so a long-running child reads the question mid-task
+// instead of at the end of its run.
 export function buildChildQuestionMessage(
   job: JobSnapshot,
-  question: string,
-): { message: SubagentQuestionMessage; options: { triggerTurn: true; deliverAs: "followUp" } } {
+  pending: JobQuestionPending,
+): { message: SubagentQuestionMessage; options: { triggerTurn: true; deliverAs: "steer" } } {
   const header = `Subagent job ${job.id} (${job.task.agent}) is waiting for an answer:`;
-  // The hint verbatim, then this message's own two sentences around it: what
-  // the answer does, and that leaving the question alone is legitimate.
+  // The hint verbatim, then this message's own sentences around it: what the
+  // answer does, that the task continues unchanged, and that leaving the
+  // question alone is legitimate.
   const instruction =
-    `${answerHint(job.id)} ` +
+    `${answerHint(pending.id)} ` +
     "What you send is delivered to the child as the answer to its question. " +
-    "If no answer is needed, do nothing: the question expires on its own timeout.";
-  // The question's identity rides with it, taken from the open question itself
-  // rather than derived from this message: two questions of the same job differ
-  // only by this stamp, and a renderer comparing it against the job's current
-  // callback.pending is what tells an open question from an answered one or one
-  // that died unanswered. Omitted — never present-but-undefined — when no
-  // question is pending, so the pre-field message shape is preserved.
-  const askedAt = job.callback?.pending?.askedAt;
+    "Answer with that one call and then continue the work you were doing unchanged. " +
+    "If no answer is needed, do nothing: the question closes when the job settles or is cancelled.";
 
   return {
     message: {
       customType: SUBAGENT_QUESTION_MESSAGE_TYPE,
-      content: [header, question, instruction].join("\n\n"),
+      content: [header, pending.question, instruction].join("\n\n"),
+      display: true,
+      details: questionDetails(job, pending),
+    },
+    options: { triggerTurn: true, deliverAs: "steer" },
+  };
+}
+
+export const SUBAGENT_QUESTION_CLOSED_MESSAGE_TYPE = "subagent-question-closed";
+
+export interface SubagentQuestionClosedMessageDetails {
+  jobId: string;
+  runId: string;
+  task: JobTask;
+  question: string;
+  questionId: string;
+  direction: QuestionDirection;
+  reason: QuestionCloseReason;
+}
+
+export interface SubagentQuestionClosedMessage {
+  customType: typeof SUBAGENT_QUESTION_CLOSED_MESSAGE_TYPE;
+  content: string;
+  display: true;
+  details: SubagentQuestionClosedMessageDetails;
+}
+
+// Why a question closed without an answer, one wording per reason: the job is
+// gone, or the session that asked is.
+const CLOSED_REASON_TEXT: Record<QuestionCloseReason, string> = {
+  "job-settled": "the job settled before the question was answered",
+  "job-cancelled": "the job was cancelled before the question was answered",
+  "session-ended": "the launching session ended before the question was answered; decide with what you have",
+};
+
+// The closure notice: which question closed, why, then the question itself.
+export function buildQuestionClosedMessage(
+  job: JobSnapshot,
+  pending: JobQuestionPending,
+  reason: QuestionCloseReason,
+): { message: SubagentQuestionClosedMessage; options: { triggerTurn: true; deliverAs: "steer" } } {
+  const header = `Question ${pending.id} to job ${job.id} (${job.task.agent}) closed without an answer: ${CLOSED_REASON_TEXT[reason]}.`;
+  return {
+    message: {
+      customType: SUBAGENT_QUESTION_CLOSED_MESSAGE_TYPE,
+      content: [header, pending.question].join("\n\n"),
       display: true,
       details: {
         jobId: job.id,
         runId: job.runId,
         task: job.task,
-        question,
-        ...(askedAt !== undefined ? { askedAt } : {}),
+        question: pending.question,
+        questionId: pending.id,
+        direction: pending.direction,
+        reason,
       },
     },
-    options: { triggerTurn: true, deliverAs: "followUp" },
+    options: { triggerTurn: true, deliverAs: "steer" },
+  };
+}
+
+export const SUBAGENT_ANSWER_MESSAGE_TYPE = "subagent-answer";
+
+export interface SubagentAnswerMessageDetails {
+  jobId: string;
+  runId: string;
+  task: JobTask;
+  question: string;
+  questionId: string;
+  direction: QuestionDirection;
+  answer: string;
+}
+
+export interface SubagentAnswerMessage {
+  customType: typeof SUBAGENT_ANSWER_MESSAGE_TYPE;
+  content: string;
+  display: true;
+  details: SubagentAnswerMessageDetails;
+}
+
+// The answer to a question, delivered back to the side that asked it: which
+// question it answers, the question itself, then the answer verbatim.
+export function buildAnswerMessage(
+  job: JobSnapshot,
+  pending: JobQuestionPending,
+  answer: string,
+): { message: SubagentAnswerMessage; options: { triggerTurn: true; deliverAs: "steer" } } {
+  const header = pending.direction === "from-child"
+    ? `Subagent job ${job.id} (${job.task.agent}) answered question ${pending.id}:`
+    : `Question ${pending.id} to job ${job.id} (${job.task.agent}) was answered:`;
+  return {
+    message: {
+      customType: SUBAGENT_ANSWER_MESSAGE_TYPE,
+      content: [header, pending.question, answer].join("\n\n"),
+      display: true,
+      details: {
+        jobId: job.id,
+        runId: job.runId,
+        task: job.task,
+        question: pending.question,
+        questionId: pending.id,
+        direction: pending.direction,
+        answer,
+      },
+    },
+    options: { triggerTurn: true, deliverAs: "steer" },
+  };
+}
+
+// The same message in the other direction: a child session is told its caller
+// asks it something, the question verbatim, and how to answer it.
+export function buildParentQuestionMessage(
+  job: JobSnapshot,
+  pending: JobQuestionPending,
+): { message: SubagentQuestionMessage; options: { triggerTurn: true; deliverAs: "steer" } } {
+  const header = `Job ${job.id}'s caller asks you a question:`;
+  const instruction =
+    `${answerHint(pending.id)} ` +
+    "What you send is delivered to the caller as the answer to its question. " +
+    "Answer with that one call and then continue your task unchanged. " +
+    "If no answer is needed, do nothing: the question closes when the job settles or is cancelled.";
+  return {
+    message: {
+      customType: SUBAGENT_QUESTION_MESSAGE_TYPE,
+      content: [header, pending.question, instruction].join("\n\n"),
+      display: true,
+      details: questionDetails(job, pending),
+    },
+    options: { triggerTurn: true, deliverAs: "steer" },
   };
 }

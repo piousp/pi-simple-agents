@@ -40,6 +40,19 @@ test("mintJobId: two sessions of one hub take their ids from one counter, from S
   assert.equal(hub.mintJobId(), "S1004");
 });
 
+// --- mintQuestionId ---
+
+test("mintQuestionId: the question counter starts at Q1001 for every hub, whatever job number the hub was seeded with", () => {
+  const hub = createJobTreeHub(2001);
+  assert.equal(typeof hub.mintQuestionId, "function");
+  assert.equal(hub.mintJobId(), "S2001");
+  assert.equal(hub.mintQuestionId(), "Q1001");
+  assert.equal(hub.mintQuestionId(), "Q1002");
+  // The job-number seed stays out of the question counter: a default hub takes
+  // its question ids from the same Q1001.
+  assert.equal(createJobTreeHub().mintQuestionId(), "Q1001");
+});
+
 // --- attach ---
 
 test("attach: claims a child dir only while a note waits for it, and a repeat claim stays true", () => {

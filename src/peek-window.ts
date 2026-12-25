@@ -77,7 +77,7 @@ export function buildHeader(job: JobSnapshot, now: number, theme: PeekTheme): st
     theme.fg(statusColor(job.state.status), job.state.status),
     `\u00b7 ${formatElapsed(elapsedUntil - job.startedAt)}`,
   ];
-  if (job.callback?.pending) parts.push(`\u00b7 ${WAITING_FOR_ANSWER}`);
+  if ((job.callback?.pending?.length ?? 0) > 0) parts.push(`\u00b7 ${WAITING_FOR_ANSWER}`);
   if (job.progress.usage) parts.push(`\u00b7 ${theme.fg("dim", formatRunUsage(job.progress.usage))}`);
   return parts.join(" ");
 }

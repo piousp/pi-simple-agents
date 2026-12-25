@@ -5,6 +5,11 @@ import {
   buildSubagentAckResult,
   buildJobCompletionMessage,
   buildChildQuestionMessage,
+  buildParentQuestionMessage,
+  buildAnswerMessage,
+  buildQuestionClosedMessage,
+  SUBAGENT_QUESTION_CLOSED_MESSAGE_TYPE,
+  SUBAGENT_ANSWER_MESSAGE_TYPE,
   SUBAGENT_RESULT_MESSAGE_TYPE,
   SUBAGENT_QUESTION_MESSAGE_TYPE,
 } from "../../src/job-messages.ts";
@@ -190,15 +195,144 @@ test("buildJobCompletionMessage: failed (run-level error) carries the run, isErr
 
 // --- child question message ---
 
-// T46: the coordinator learns which child is waiting, what it asked, and how to
-// answer — the message's own details carry the job identity unchanged, and the
-// delivery options are the wake-up pair the completion message uses.
-test("buildChildQuestionMessage: names job and agent, quotes the question, and wakes the coordinator as a follow-up", () => {
-  const job = runningSnapshot({
-    callback: { asked: 1, answered: 0, pending: { question: "may I deploy now?", askedAt: 1500 } },
-  });
+// T6: the closure notice names which question closed and why — the three
+// reasons are worded apart, so the reader knows whether the job is gone or the
+// session that asked is.
+test("buildQuestionClosedMessage: names why the question ended, per reason", () => {
+  const pending = { id: "Q1001", question: "may I deploy now?", askedAt: 1500, direction: "from-child" as const };
+  const job = runningSnapshot({ callback: { asked: 1, answered: 0, settled: [{ id: "Q1001", outcome: "closed" }] } });
 
-  const { message, options } = buildChildQuestionMessage(job, "may I deploy now?");
+  const settledMsg = buildQuestionClosedMessage(job, pending, "job-settled");
+  assert.equal(settledMsg.message.customType, SUBAGENT_QUESTION_CLOSED_MESSAGE_TYPE);
+  assert.equal(settledMsg.message.customType, "subagent-question-closed");
+  assert.equal(settledMsg.message.display, true);
+  assert.match(settledMsg.message.content, /Q1001/);
+  assert.match(settledMsg.message.content, /the job settled/);
+  assert.deepEqual(settledMsg.message.details, {
+    jobId: "S1003",
+    runId: "call-1",
+    task: job.task,
+    question: "may I deploy now?",
+    questionId: "Q1001",
+    direction: "from-child",
+    reason: "job-settled",
+  });
+  assert.deepEqual(settledMsg.options, { triggerTurn: true, deliverAs: "steer" });
+
+  const cancelledMsg = buildQuestionClosedMessage(job, pending, "job-cancelled");
+  assert.match(cancelledMsg.message.content, /Q1001/);
+  assert.match(cancelledMsg.message.content, /the job was cancelled/);
+  assert.equal(cancelledMsg.message.details.reason, "job-cancelled");
+
+  const endedMsg = buildQuestionClosedMessage(job, pending, "session-ended");
+  assert.match(endedMsg.message.content, /Q1001/);
+  assert.match(endedMsg.message.content, /session/);
+  assert.equal(endedMsg.message.details.reason, "session-ended");
+});
+
+// T38: when the session that asked the question is the one that ended, nobody
+// is left to answer it: the notice names the launching session and leaves the
+// decision with the asker's own judgement.
+test("buildQuestionClosedMessage: a question its launching session left open tells the asker to decide on its own", () => {
+  const pending = { id: "Q1004", question: "may I drop the table?", askedAt: 1_500, direction: "from-child" as const };
+  const job = runningSnapshot({ callback: { asked: 1, answered: 0, settled: [{ id: "Q1004", outcome: "cancelled" }] } });
+
+  const { message } = buildQuestionClosedMessage(job, pending, "session-ended");
+
+  assert.match(
+    message.content,
+    /launching session/,
+    `the notice must name whose session ended: ${JSON.stringify(message.content)}`,
+  );
+  assert.match(message.content, /decide with what you have/, "the asker is left to decide with what it has");
+  assert.match(message.content, /Q1004/);
+  assert.equal(message.details.reason, "session-ended");
+  assert.equal(message.details.direction, "from-child");
+});
+
+// T5: the answer message carries the answer verbatim, and its details say
+// which question it answers and which way that question travelled.
+test("buildAnswerMessage: quotes the answer verbatim for both directions", () => {
+  const fromChild = { id: "Q1001", question: "which file?", askedAt: 1500, direction: "from-child" as const };
+  const toChild = { id: "Q1002", question: "which schema?", askedAt: 1500, direction: "to-child" as const };
+  const job = runningSnapshot({ callback: { asked: 1, answered: 0, pending: [fromChild, toChild] } });
+
+  const childAnswer = buildAnswerMessage(job, fromChild, "use A\nand keep the header");
+  assert.equal(childAnswer.message.customType, SUBAGENT_ANSWER_MESSAGE_TYPE);
+  assert.equal(childAnswer.message.customType, "subagent-answer");
+  assert.equal(childAnswer.message.display, true);
+  assert.ok(
+    childAnswer.message.content.includes("use A\nand keep the header"),
+    `the answer must be quoted verbatim: ${JSON.stringify(childAnswer.message.content)}`,
+  );
+  assert.deepEqual(childAnswer.message.details, {
+    jobId: "S1003",
+    runId: "call-1",
+    task: job.task,
+    question: "which file?",
+    questionId: "Q1001",
+    direction: "from-child",
+    answer: "use A\nand keep the header",
+  });
+  assert.deepEqual(childAnswer.options, { triggerTurn: true, deliverAs: "steer" });
+
+  const parentAnswer = buildAnswerMessage(job, toChild, "the v2 schema");
+  assert.equal(parentAnswer.message.customType, "subagent-answer");
+  assert.ok(parentAnswer.message.content.includes("the v2 schema"));
+  assert.deepEqual(parentAnswer.message.details, {
+    jobId: "S1003",
+    runId: "call-1",
+    task: job.task,
+    question: "which schema?",
+    questionId: "Q1002",
+    direction: "to-child",
+    answer: "the v2 schema",
+  });
+  assert.deepEqual(parentAnswer.options, { triggerTurn: true, deliverAs: "steer" });
+});
+
+// T4: the same message in the other direction: a child is told its caller asks
+// it something, which question it is, and how to answer it.
+test("buildParentQuestionMessage: tells the child its caller asks, with the question id and the answer hint", () => {
+  const pending = { id: "Q1002", question: "which schema should I use?", askedAt: 1500, direction: "to-child" as const };
+  const job = runningSnapshot({ callback: { asked: 0, answered: 0, pending: [pending] } });
+
+  const { message, options } = buildParentQuestionMessage(job, pending);
+
+  assert.equal(message.customType, SUBAGENT_QUESTION_MESSAGE_TYPE);
+  assert.equal(message.customType, "subagent-question");
+  assert.equal(message.display, true);
+  // The child reads who asks: its own caller, not another child of the job.
+  assert.match(message.content, /caller/i);
+  assert.match(message.content, /S1003/);
+  // The question whole, in a paragraph of its own.
+  assert.ok(
+    message.content.split("\n\n").includes("which schema should I use?"),
+    `the question must be its own paragraph: ${JSON.stringify(message.content)}`,
+  );
+  // The hint names the question id the answer has to carry.
+  assert.match(message.content, /subagent_callback/);
+  assert.match(message.content, /action "answer", id Q1002/);
+  assert.deepEqual(message.details, {
+    jobId: "S1003",
+    runId: "call-1",
+    task: job.task,
+    question: "which schema should I use?",
+    questionId: "Q1002",
+    direction: "to-child",
+  });
+  assert.deepEqual(options, { triggerTurn: true, deliverAs: "steer" });
+});
+
+// T3: the coordinator learns which child is waiting, what it asked, and which
+// question id to answer — the message's own details carry the question's id and
+// direction, and the delivery options are the wake-up pair the completion
+// message uses.
+test("buildChildQuestionMessage: carries the question id and direction and the subagent_callback answer hint", () => {
+  const pending = { id: "Q1001", question: "may I deploy now?", askedAt: 1500, direction: "from-child" as const };
+  const job = runningSnapshot({ callback: { asked: 1, answered: 0, pending: [pending] } });
+
+  const { message, options } = buildChildQuestionMessage(job, pending);
 
   assert.equal(message.customType, SUBAGENT_QUESTION_MESSAGE_TYPE);
   assert.equal(message.customType, "subagent-question");
@@ -211,46 +345,25 @@ test("buildChildQuestionMessage: names job and agent, quotes the question, and w
     message.content.split("\n\n").includes("may I deploy now?"),
     `the question must be its own paragraph: ${JSON.stringify(message.content)}`,
   );
-  // The actionable line names the tool, both actions and the job id, and says
-  // the sent message becomes the answer.
-  assert.match(message.content, /subagent_job/);
-  assert.match(message.content, /steer/);
-  assert.match(message.content, /followUp/);
-  assert.match(message.content, /S1003/);
-  assert.match(message.content, /answer/i);
-  // Ignoring the question stays legitimate: it expires on its own timeout.
-  assert.match(message.content, /timeout/i);
+  // The actionable line names the tool, the action and this question's id:
+  // several questions of one job can be open at a time, and the id is what
+  // tells them apart.
+  assert.match(message.content, /subagent_callback/);
+  assert.match(message.content, /action "answer", id Q1001/);
+  // Leaving the question alone stays legitimate: it closes with the job.
+  assert.match(message.content, /closes when the job settles or is cancelled/);
 
-  // T10: the identity of THAT question travels with the message — the same
-  // askedAt the registry stamped on callback.pending — because two questions of
-  // the same job are told apart by it, and only by it.
+  // The identity of THAT question travels with the message: its id and the
+  // direction it travels, taken from the pending question itself.
   assert.deepEqual(message.details, {
     jobId: "S1003",
     runId: "call-1",
     task: job.task,
     question: "may I deploy now?",
-    askedAt: 1500,
+    questionId: "Q1001",
+    direction: "from-child",
   });
-  assert.deepEqual(options, { triggerTurn: true, deliverAs: "followUp" });
-});
-
-// T11: with no question open the snapshot carries no pending (the presence rule
-// in background-jobs.ts toSnapshot), so there is no identity to copy and the key
-// is OMITTED — never present-but-undefined, the rule params and callback follow.
-// A message persisted by a build without this field is then the same shape as a
-// fresh one, which is what makes "no identity to compare" recognizable.
-test("buildChildQuestionMessage: details omits askedAt when the snapshot carries no pending question", () => {
-  const job = runningSnapshot({ callback: { asked: 1, answered: 1 } });
-
-  const { message } = buildChildQuestionMessage(job, "may I deploy now?");
-
-  assert.equal(Object.hasOwn(message.details, "askedAt"), false);
-  assert.deepEqual(message.details, {
-    jobId: "S1003",
-    runId: "call-1",
-    task: job.task,
-    question: "may I deploy now?",
-  });
+  assert.deepEqual(options, { triggerTurn: true, deliverAs: "steer" });
 });
 
 test("buildJobCompletionMessage: errored (infrastructure) header carries the exception, no run", () => {
@@ -264,6 +377,23 @@ test("buildJobCompletionMessage: errored (infrastructure) header carries the exc
   assert.equal("run" in message.details, false);
   assert.equal("usage" in message.details, false);
   assert.deepEqual(options, { triggerTurn: true, deliverAs: "followUp" });
+});
+
+// T7: only the questions the child asked its caller are counted. A job whose
+// own caller asked it something (an open to-child question) has asked its
+// caller nothing, so neither the line nor the key appears.
+test("buildJobCompletionMessage: counts only the child's questions and omits the line when it asked none", () => {
+  const result: AgentRunResult = { agent: "scout", task: "a", durationMs: 1, status: "success", finalText: "done" };
+  const toChild = { id: "Q1001", question: "which schema?", askedAt: 1500, direction: "to-child" as const };
+  const job = runningSnapshot({
+    task: { agent: "scout", task: "a" },
+    callback: { asked: 0, answered: 0, pending: [toChild] },
+  });
+
+  const { message } = buildJobCompletionMessage(settledOf(job, { status: "completed", settledAt: 2_000, result }));
+
+  assert.doesNotMatch(message.content, /Questions to its caller/);
+  assert.equal("questions" in message.details, false);
 });
 
 // T42: a job that asked its caller questions reports them back when it settles,

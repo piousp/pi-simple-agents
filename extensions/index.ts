@@ -7,13 +7,15 @@ import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { createAgentRegistry, type AgentRegistryPaths } from "../src/agent-registry.ts";
 import { MAX_TIMEOUT_MS, type RunAgentViaSdkOptions } from "../src/run.ts";
 import { SUBAGENT_TOOL_NAME, SUBAGENT_JOB_TOOL_NAME } from "../src/extension-binding.ts";
+import { answerOutcomeOfRegistry, askOutcomeOfRegistry, createSubagentCallbackTool } from "../src/callback-tool.ts";
 import { errorToolResult } from "../src/format-results.ts";
-import { createRenderSubagentCall, renderSubagentResult, renderSubagentResultMessage, createRenderSubagentQuestionMessage, type GetAgents } from "../src/render-extensions.ts";
+import { createRenderSubagentCall, renderSubagentResult, renderSubagentResultMessage, type GetAgents } from "../src/render-extensions.ts";
+import { createRenderQuestionMessage } from "../src/render-question.ts";
 import { runSingleTask, RUN_INDEX } from "../src/task-runner.ts";
 import { validateSubagentParams, resolveAgent, invocationOverrideOf, applyInvocationOverride } from "../src/validate.ts";
 import type { SubagentParams as ValidatedSubagentParams, ValidationResult } from "../src/validate.ts";
-import { buildSubagentToolResult, buildSubagentAckResult, buildJobCompletionMessage, buildChildQuestionMessage, SUBAGENT_RESULT_MESSAGE_TYPE, SUBAGENT_QUESTION_MESSAGE_TYPE, type SubagentJobMessageDetails } from "../src/job-messages.ts";
-import { createJobRegistry, createSettleBarrier, isActive, type JobSnapshot, type SettledJob, type JobTask } from "../src/background-jobs.ts";
+import { buildSubagentToolResult, buildSubagentAckResult, buildJobCompletionMessage, buildChildQuestionMessage, buildAnswerMessage, buildQuestionClosedMessage, SUBAGENT_RESULT_MESSAGE_TYPE, SUBAGENT_QUESTION_MESSAGE_TYPE, type SubagentJobMessageDetails } from "../src/job-messages.ts";
+import { createJobRegistry, createSettleBarrier, isActive, type JobQuestionPending, type JobSnapshot, type QuestionCloseReason, type SettledJob, type JobTask } from "../src/background-jobs.ts";
 import { createJobWidget } from "../src/job-widget.ts";
 import { buildJobListText, buildJobStatusText, buildSubagentSessionText, buildSubagentStatusText, buildHelpText, parseSubagentsCommand, describeCancelResult, describeInjectResult, describeClearResult, jobNotFoundText, NO_JOBS_TEXT, resolveAutoTarget, resolveActiveTarget, ambiguousJobsText, buildRelaunchCandidatesText, buildRelaunchResultText, resolveRelaunchTarget, relaunchNotFoundText, notContinuableText, consumedOrphanText, noTaskText, agentNameNotOnDiskText, isConsumedOrphan, outOfRangeRelaunchFields, NO_RETRYABLE_RUNS_TEXT, NO_CONTINUABLE_RUNS_TEXT, type SubagentStatusAccumulator, type RelaunchKind } from "../src/job-view.ts";
 import { toAggregatedUsage, type RunUsage } from "../src/usage.ts";
@@ -222,8 +224,35 @@ function settledUsageRecord(usage: RunUsage | undefined, agent: string): UsageRe
 // call here). No try/catch: notifyQuestion in src/background-jobs.ts already
 // contains a throwing handler and warns with its cause, so catching here would
 // only lose that reason and leave the question unnotified either way.
-export function deliverChildQuestion(pi: Pick<ExtensionAPI, "sendMessage">, job: JobSnapshot, question: string): void {
-  const { message, options } = buildChildQuestionMessage(job, question);
+export function deliverChildQuestion(pi: Pick<ExtensionAPI, "sendMessage">, job: JobSnapshot, pending: JobQuestionPending): void {
+  const { message, options } = buildChildQuestionMessage(job, pending);
+  pi.sendMessage(message, options);
+}
+
+// The registry's onAnswer hook, sibling of deliverChildQuestion: the answer the
+// child of one of this session's jobs gave to a question this session asked it
+// is assembled once in src/job-messages.ts and sent into this session here, so
+// the asker reads it as a message of its own conversation.
+export function deliverAnswer(
+  pi: Pick<ExtensionAPI, "sendMessage">,
+  job: JobSnapshot,
+  pending: JobQuestionPending,
+  answer: string,
+): void {
+  const { message, options } = buildAnswerMessage(job, pending, answer);
+  pi.sendMessage(message, options);
+}
+
+// The registry's onQuestionClosed hook, sibling of deliverAnswer: the closure
+// and its reason are assembled in src/job-messages.ts and sent into this
+// session here.
+export function deliverQuestionClosed(
+  pi: Pick<ExtensionAPI, "sendMessage">,
+  job: JobSnapshot,
+  pending: JobQuestionPending,
+  reason: QuestionCloseReason,
+): void {
+  const { message, options } = buildQuestionClosedMessage(job, pending, reason);
   pi.sendMessage(message, options);
 }
 
@@ -461,6 +490,7 @@ export default async function (
   const jobs = createJobRegistry({
     now: Date.now,
     mintJobId: treeHub.mintJobId,
+    mintQuestionId: treeHub.mintQuestionId,
     onSettled: (job) => {
       deliverJobResult(pi, job);
       // setStatus is a no-op outside the TUI (the host's non-interactive UI
@@ -492,7 +522,13 @@ export default async function (
     // Fired synchronously when a child opens a question: the message wakes the
     // coordinator's turn so it can answer with subagent_job steer, instead of
     // the child blocking until its own timeout goes by.
-    onQuestion: (job, question) => deliverChildQuestion(pi, job, question),
+    onQuestion: (job, pending) => deliverChildQuestion(pi, job, pending),
+    // Fired when the child of one of this session's jobs answers a question
+    // this session asked it: the answer arrives as a message in this session.
+    onAnswer: (job, pending, answer) => deliverAnswer(pi, job, pending, answer),
+    // Fired when a question this session asked closes with nobody answering
+    // it: the closure and its reason arrive as a message in this session.
+    onQuestionClosed: (job, pending, reason) => deliverQuestionClosed(pi, job, pending, reason),
   });
   const activeRunAgents = () =>
     new Map(jobs.list().filter((j) => isActive(j.state)).map((j) => [j.runId, j.task.agent] as const));
@@ -912,6 +948,19 @@ export default async function (
     },
   });
 
+  // The unified question tool. Every session registers its own copy with its
+  // own session edge, so a session answers the questions its own children
+  // asked, by the id each question message carries. The copy injected into a
+  // subagent carries the edge to the session that launched it instead (see
+  // src/task-runner.ts).
+  pi.registerTool(createSubagentCallbackTool({
+    session: {
+      askChild: async (jobId, question) => askOutcomeOfRegistry(jobId, await jobs.askChild(jobId, question)),
+      answerChildQuestion: async (questionId, answer) =>
+        answerOutcomeOfRegistry(await jobs.answerQuestion(questionId, answer)),
+    },
+  }));
+
   pi.registerMessageRenderer(SUBAGENT_RESULT_MESSAGE_TYPE, renderSubagentResultMessage);
   // The question message is its own custom type, so it needs its own renderer:
   // an unregistered type falls back to the host's generic rendering, which
@@ -920,7 +969,7 @@ export default async function (
   // background follows the question as it settles.
   pi.registerMessageRenderer(
     SUBAGENT_QUESTION_MESSAGE_TYPE,
-    createRenderSubagentQuestionMessage((id) => jobs.get(id)),
+    createRenderQuestionMessage((id) => jobs.get(id)),
   );
 
   pi.registerCommand("subagents", {

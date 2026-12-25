@@ -5,7 +5,7 @@ import type { AgentConfig } from "./agents.ts";
 import { applyInvocationOverride } from "./agents.ts";
 import type { CallbackChannel } from "./background-jobs.ts";
 import { createSubagentBudgetTool } from "./budget.ts";
-import { createSubagentCallbackTool } from "./callback-tool.ts";
+import { createSubagentCallbackTool, answerOutcomeOfChannel, callbackHostOf, SUBAGENT_CALLBACK_TOOL_NAME, type CallbackToolHost, type LauncherQuestionEdge, type SessionQuestionEdge } from "./callback-tool.ts";
 import { resolveChildTools } from "./extension-binding.ts";
 import { runAgentViaSdk, type AgentRunResult, type RunAgentViaSdkOptions, type RunBudgetState } from "./run.ts";
 import type { ProgressTracker } from "./progress.ts";
@@ -102,6 +102,38 @@ function repairDanglingToolCalls(manager: { getEntries(): unknown[]; appendMessa
   }
 }
 
+// The injected tool's edge to the launching session: the per-job channel the
+// job handed to this run, shaped as the tool's launcher edge.
+function launcherEdgeOf(channel: CallbackChannel): LauncherQuestionEdge {
+  return {
+    ask: (question) => channel.ask(question),
+    answer: async (questionId, answer) => answerOutcomeOfChannel(channel.answer(questionId, answer)),
+  };
+}
+
+type ChildAgentSession = Awaited<ReturnType<RunAgentViaSdkOptions["createSession"]>>["session"];
+
+// The child session's own downward edge: the subagent_callback its own extension
+// instance registered, which that session's extensionRunner resolves.
+function childSessionEdgeOf(session: ChildAgentSession | undefined): SessionQuestionEdge | undefined {
+  return callbackHostOf(session?.extensionRunner.getToolDefinition(SUBAGENT_CALLBACK_TOOL_NAME))?.session;
+}
+
+// The injected tool's host: the edge to the launching session it was handed, and
+// the edge to the child session's own jobs, read from the tool that session
+// registered each time it is used.
+function injectedCallbackHost(
+  channel: CallbackChannel,
+  childSessionOf: () => ChildAgentSession | undefined,
+): CallbackToolHost {
+  return {
+    launcher: launcherEdgeOf(channel),
+    get session() {
+      return childSessionEdgeOf(childSessionOf());
+    },
+  };
+}
+
 // Runs one task end-to-end: resource loader creation/reload, session manager
 // creation, the SDK run, and progress tracking teardown. The tracker (owned
 // by the background job that invoked this) receives tool-use progress (see
@@ -123,11 +155,19 @@ export async function runSingleTask(
   // this child may reach, so the extras follow the override, not the file.
   const extras = resolveChildTools(effectiveAgent, disallowChildCallback === true);
   const budgetState: RunBudgetState | undefined = extras.budget !== undefined ? { turnCount: 0 } : undefined;
+  let childSession: ChildAgentSession | undefined;
+  const createChildSession: RunAgentViaSdkOptions["createSession"] = async (sessionOptions) => {
+    const created = await createSession(sessionOptions);
+    childSession = created.session;
+    return created;
+  };
   // undefined (never an empty array) when nothing is injected: the SDK option
   // and the allowlist merge both read absence as "no extras". A channel is not
   // enough on its own — the extras' verdict and the channel must both be there.
   const customTools = [
-    ...(extras.injectCallback && callbackChannel !== undefined ? [createSubagentCallbackTool(callbackChannel)] : []),
+    ...(extras.injectCallback && callbackChannel !== undefined
+      ? [createSubagentCallbackTool(injectedCallbackHost(callbackChannel, () => childSession))]
+      : []),
     ...(budgetState !== undefined ? [createSubagentBudgetTool(budgetState)] : []),
   ];
   const injectedTools = customTools.length > 0 ? customTools : undefined;
@@ -164,7 +204,7 @@ export async function runSingleTask(
       {
         modelRuntime,
         signal,
-        createSession,
+        createSession: createChildSession,
         resourceLoader,
         sessionManager: manager,
         getModel: (provider, modelId) => modelRuntime.getModel(provider, modelId),

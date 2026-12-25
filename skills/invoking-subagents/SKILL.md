@@ -116,32 +116,52 @@ failure: relaunch it [ONLY] when the user asks.
 
 ## Answering a subagent's question
 
-A run that needs a decision only its caller can make stops and asks: it calls
-`subagent_callback`, and that tool stays blocked until an answer arrives, the child's own timeout
-expires, or the job is cancelled. The question lands in this conversation as its own message,
-carrying the job id, the agent, and the question verbatim. [ALWAYS] read it before deciding: the
-child stopped because it cannot continue on its own.
-
-Answer it with the two inject verbs. `steer` or `followUp` against a job with a pending question
-delivers the message to the child as the answer, instead of injecting it into the live session or
-queueing it for the end of the run:
+`subagent_callback` is the one tool for questions, in both directions: a child asks the session
+that launched it, and a session asks a direct child job. One `action` field decides which half of
+the cycle a call is, and neither half waits:
 
 ```json
-{"action": "steer", "id": "S1001", "message": "Use the Postgres schema under db/migrations; ignore the legacy one."}
+{"action": "ask", "to": "S1001", "question": "Which schema do the migrations target?"}
+```
+```json
+{"action": "ask", "question": "Which schema should the migrations target? The launch did not say."}
+```
+```json
+{"action": "answer", "id": "Q1001", "answer": "Use the Postgres schema under db/migrations; ignore the legacy one."}
 ```
 
-The message text is the whole answer: the child receives it verbatim and nothing else, so put the
-decision in it rather than a pointer to where the decision lives. With no question pending, both
-verbs behave exactly as described above.
+`ask` returns the question id at once, and the answer arrives later as a message of its own in the
+session that asked. Nothing is blocked while the answer is on its way, so the run that asked keeps
+working and reads the answer at its next turn. Every question carries a process-unique id (`Q1001`,
+`Q1002`, ...), so several can be open on one job at a time; put every point you need into a single
+message anyway, since one id answers one question.
 
-One question per run at a time. While a question waits, a second `subagent_callback` call from the
-same run is refused, so the child is expected to put every point into a single message. Answering,
-or letting the question expire, frees the slot.
+`to` names a direct child job, which must be running with a live session: a question asked of an
+unknown, settled or still-starting job is refused with the state it is in, and nothing is
+delivered. Without `to` the question goes to the session that launched this run, which is the
+child's side of the contract. A top-level session has no caller to ask, so there `to` is required,
+and a nested job — a grandchild — is never a target from above it.
 
-Not answering is a legitimate answer. The child waits its `timeoutMs` (five minutes by default, or
-the value it passed for that call), then gets an error with no answer and carries on with its own
-judgment. Silence therefore reads as "decide it yourself", never as "stop", so answer when the
-decision actually matters; a withdrawn question costs the child the wait and nothing more.
+The question lands in the other session as a `subagent-question` message carrying the job, the
+agent, the direction and the question verbatim, plus the line that says how to answer it. It is
+delivered with `steer` semantics: at the next turn boundary, after the current tool calls finish
+and before the next model call, without aborting anything in flight, so a long-running child reads
+it mid-task and is told to answer with that one call and continue its task unchanged. The
+answer comes back as a `subagent-answer` message with the answer verbatim, and it is the whole of
+what the other side receives. [ALWAYS] answer when the decision actually matters: the asking run
+carried on without it, and only that message delivers it.
+
+`answer` takes the id exactly as the question message carried it. An id resolves only in the
+session it was asked in, so an unknown id answers like one from another session, and a question
+that has already closed is refused with the reason it closed.
+
+There is no timeout to configure and nothing to wait out. A question closes without an answer when
+its job settles, when its job is cancelled, or when the session that owns it ends; the asker then
+gets a `subagent-question-closed` message naming which of the three it was, and a later `answer` is
+refused with that closure. Silence therefore reads as "decide it yourself", never as "stop".
+
+`steer` and `followUp` are interventions and never answers: they inject into the child's live
+session and leave an open question exactly as it was.
 
 The capability is switchable by whoever runs it:
 
@@ -151,7 +171,10 @@ The capability is switchable by whoever runs it:
 - Globally, with `"disallowChildCallback": true` under the `pi-simple-agents` key of
   `settings.json`. Absent means enabled.
 
-A child that cannot open a question runs exactly as it did before the tool existed.
+Every session registers the tool, so the switch is what withholds it: the name is kept out of the
+child's allowlist and named in its session's `excludeTools`, which removes the session's own
+registered copy along with the injected one. A child that cannot hold the tool runs exactly as it
+did before the tool existed.
 
 ## Checking a run's budget
 

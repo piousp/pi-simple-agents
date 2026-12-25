@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.10.0
+
+- Fix: `subagent-question`, `subagent-answer` and `subagent-question-closed` messages are delivered with `steer` semantics instead of `followUp`, so a long-running child reads a question at its next turn boundary mid-task instead of at the end of its run; the question message also tells the receiver to answer with that one call and continue its task unchanged.
+- New: question ids come from one counter shared by the whole process, `Q1001` and up, so one id names exactly one question even when two are asked in the same millisecond.
+- New: a job's callback block lists every question open on it with its own id and direction, and records each closed question's own outcome by id, so more than one question can be open on a job at a time.
+- Breaking: `subagent_callback` is the one question tool and neither direction blocks. `action: "ask"` returns the question id at once and the answer arrives later as a message in the asker's session; `timeoutMs` is gone.
+- Behavior change: `subagent_job` `steer` and `followUp` against a job with an open question inject into the live session and leave the question open. They are interventions again, and the `answered` outcome they used to report is gone.
+- New: a parent asks a direct child mid-run with `subagent_callback` `action: "ask"` and the job id in `to`. The question lands in the child's session as a message and the answer reaches the parent's session as a message, the parent's call returning at once.
+- New: an unanswered question closes when its job settles or is cancelled, or when the session that owns it ends, and the asker is told in its own session why it closed. There is no timeout to configure.
+- New: a child asks its own direct children through the `subagent_callback` tool its own session registers, so grandchildren are reached transitively on the same contract.
+- Fix: `disallowedTools: subagent_callback` and `pi-simple-agents.disallowChildCallback` keep withholding the tool now that every session's extension registers it, excluding both the injected copy and the session-registered one.
+- Fix: the `subagent` and `subagent_job` descriptions say `subagent_callback` carries `action: "ask"` and `action: "answer"` in both directions, and that `steer` and `followUp` never answer a question.
+- Fix: a question the caller asked a child is on the job's callback block while its message is being delivered and gone again when that delivery fails, and a child's question is recorded answered before its answer message is delivered and reopened when that delivery fails, so a job settling inside either window no longer loses the question.
+- Fix: a question that closes because its session ended announces nothing — its asker is the session that is ending — so a shutdown writes no closure notice into the terminating session.
+- Fix: the `subagent-question` block says how to answer with the shared `answerHint` (`subagent_callback`), and no longer prints the retired `steer`/`followUp` and timeout instruction.
+- Fix: a question whose answer fails to deliver after its job settled or was cancelled keeps that job's own ending instead of reopening, and a question the caller asked whose failed delivery closed it leaves no trace on the record.
+
 ## 1.9.0
 
 - Breaking: the package now requires pi 1.8.0 or later. Each settled job records its usage with `pi.appendUsage`, called directly, so a host older than 1.8.0 fails on the first settle rather than only missing the feature; `DEFAULT_TIMEOUT_MS` is also gone from the public exports.

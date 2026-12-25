@@ -57,14 +57,19 @@ test("SUBAGENT_BASE_DESCRIPTION: retry/continue relaunch recorded params when pe
   assert.doesNotMatch(SUBAGENT_BASE_DESCRIPTION, /never retry or continue/i);
 });
 
-// A child can ask its launcher a question; the launcher's tool description is
-// where the model learns that, since the tool it calls (`subagent`) is the
-// same one that starts the run.
-test("SUBAGENT_BASE_DESCRIPTION: says a subagent can ask a question with subagent_callback, answered through subagent_job", () => {
+// One tool carries both halves of the question cycle, in both directions, and
+// the launcher's tool description is where the model learns that, since the
+// tool it calls (`subagent`) is the same one that starts the run.
+test("SUBAGENT_BASE_DESCRIPTION: says subagent_callback carries ask and answer in both directions and that steer and followUp never answer", () => {
   assert.match(SUBAGENT_BASE_DESCRIPTION, /subagent_callback/);
-  assert.match(SUBAGENT_BASE_DESCRIPTION, /ask/i);
   assert.match(SUBAGENT_BASE_DESCRIPTION, /question/i);
-  assert.match(SUBAGENT_BASE_DESCRIPTION, /`subagent_job`/);
+  assert.match(SUBAGENT_BASE_DESCRIPTION, /`action` `ask`/);
+  assert.match(SUBAGENT_BASE_DESCRIPTION, /`action` `answer`/);
+  assert.match(SUBAGENT_BASE_DESCRIPTION, /in both directions/i);
+  assert.match(SUBAGENT_BASE_DESCRIPTION, /`steer` and `followUp`[^.]*never answer a question/i);
+  // The retired wording that routed the answer through subagent_job is gone.
+  assert.doesNotMatch(SUBAGENT_BASE_DESCRIPTION, /receives as its answer/i);
+  assert.doesNotMatch(SUBAGENT_BASE_DESCRIPTION, /answer it with `subagent_job`/);
 });
 
 // The job tool's own description is what the model reads when it decides
@@ -81,12 +86,18 @@ test("SUBAGENT_JOB_DESCRIPTION: names all seven actions and the unlimited-interv
   assert.doesNotMatch(SUBAGENT_JOB_DESCRIPTION, /refused/i);
 });
 
-// steer/followUp behave differently against a job that is waiting on a
-// question, and the model only knows it from this description.
-test("SUBAGENT_JOB_DESCRIPTION: says steer and followUp answer a waiting subagent_callback question instead of injecting", () => {
+// steer and followUp are interventions only: they never answer an open
+// question, and the model only knows that from this description.
+test("SUBAGENT_JOB_DESCRIPTION: keeps its seven actions and no longer promises answering through steer or followUp", () => {
+  for (const action of ["status", "list", "cancel", "steer", "followUp", "retry", "continue"]) {
+    assert.ok(SUBAGENT_JOB_DESCRIPTION.includes(action), `expected the action ${action} in the description`);
+  }
   assert.match(SUBAGENT_JOB_DESCRIPTION, /subagent_callback/);
-  assert.match(SUBAGENT_JOB_DESCRIPTION, /question/i);
-  assert.match(SUBAGENT_JOB_DESCRIPTION, /answer/i);
+  assert.match(SUBAGENT_JOB_DESCRIPTION, /`action` `ask`/);
+  assert.match(SUBAGENT_JOB_DESCRIPTION, /`action` `answer`/);
+  assert.match(SUBAGENT_JOB_DESCRIPTION, /`steer` and `followUp` never answer a question/i);
+  // The retired wording that turned steer or followUp into the answer is gone.
+  assert.doesNotMatch(SUBAGENT_JOB_DESCRIPTION, /delivered as that answer/i);
 });
 
 test("buildSubagentToolDescription: single agent appends an available-agents section", () => {

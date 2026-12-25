@@ -44,6 +44,7 @@ export interface JobTreeSession {
 
 export interface JobTreeHub {
   mintJobId(): string;
+  mintQuestionId(): string;
   openSession(): JobTreeSession;
 }
 
@@ -120,6 +121,7 @@ function appendJobNode(state: FlattenState, job: JobSnapshot, level: number): vo
 
 export function createJobTreeHub(firstJobNumber: number = FIRST_JOB_NUMBER): JobTreeHub {
   let nextJobNumber = firstJobNumber;
+  let nextQuestionNumber = FIRST_JOB_NUMBER;
   const notes = new Map<string, JobTreeNote>();
   const published = new Map<string, readonly JobSnapshot[]>();
   // The SESSION is the weak reference, never the callback: a session owns its
@@ -142,6 +144,14 @@ export function createJobTreeHub(firstJobNumber: number = FIRST_JOB_NUMBER): Job
     const jobId = `S${nextJobNumber}`;
     nextJobNumber += 1;
     return jobId;
+  }
+
+  // "Q" for "question", on its own counter so question ids never move with the
+  // job ids.
+  function mintQuestionId(): string {
+    const questionId = `Q${nextQuestionNumber}`;
+    nextQuestionNumber += 1;
+    return questionId;
   }
 
   const links: JobTreeLinks = {
@@ -250,7 +260,7 @@ export function createJobTreeHub(firstJobNumber: number = FIRST_JOB_NUMBER): Job
     }
   }
 
-  return { mintJobId, openSession };
+  return { mintJobId, mintQuestionId, openSession };
 }
 
 const PROCESS_JOB_TREE_KEY = "pi-simple-agents:job-tree";
