@@ -4029,7 +4029,7 @@ test("wiring: the session registers subagent_callback and answers a child's ques
   assert.equal(answerMessage.customType, "subagent-answer");
   assert.match(answerMessage.content, /yes, deploy after 18:00/);
   assert.equal(answerMessage.details.questionId, questionId);
-  assert.deepEqual(delivered[0].options, { triggerTurn: true, deliverAs: "followUp" });
+  assert.deepEqual(delivered[0].options, { triggerTurn: true, deliverAs: "steer" });
 
   unblock?.();
   await waitUntil(() => completionMessagesOf(pi, jobId).length > 0);
@@ -4093,7 +4093,7 @@ test("wiring: a child's ask reaches this session as exactly one subagent-questio
   assert.equal(payload.details.question, "may I deploy now?");
   assert.equal(payload.details.direction, "from-child");
   assert.match(askResults[0], new RegExp(payload.details.questionId), "the asking child is told the same id the message carries");
-  assert.deepEqual(opened[0].options, { triggerTurn: true, deliverAs: "followUp" });
+  assert.deepEqual(opened[0].options, { triggerTurn: true, deliverAs: "steer" });
 
   // A job whose child never asks contributes nothing to the channel.
   const quiet = await pi.tool.execute("call-no-question", { agent: "scout", task: "no questions please" }, undefined, undefined, ctx);
@@ -4162,7 +4162,7 @@ test("wiring: the parent asks a direct child through the registered tool and the
   assert.equal(question.details.jobId, jobId);
   assert.equal(question.details.direction, "to-child");
   assert.match(question.content, /which schema\?/);
-  assert.deepEqual(delivered[0].options, { triggerTurn: true, deliverAs: "followUp" });
+  assert.deepEqual(delivered[0].options, { triggerTurn: true, deliverAs: "steer" });
   assert.match(
     asked.content[0].text,
     new RegExp(question.details.questionId),
@@ -4191,7 +4191,7 @@ test("wiring: the parent asks a direct child through the registered tool and the
   assert.equal(answer.details.questionId, question.details.questionId);
   assert.equal(answer.details.answer, "the v2 schema");
   assert.match(answer.content, /the v2 schema/);
-  assert.deepEqual(answerMessages()[0].options, { triggerTurn: true, deliverAs: "followUp" });
+  assert.deepEqual(answerMessages()[0].options, { triggerTurn: true, deliverAs: "steer" });
 
   unblock?.();
   await waitUntil(() => completionMessagesOf(pi, jobId).length > 0);
@@ -4315,7 +4315,7 @@ test("wiring: a child job settling with the caller's question open delivers one 
   assert.equal(closed.details.direction, "to-child");
   assert.equal(closed.details.reason, "job-settled");
   assert.match(closed.content, /which schema\?/);
-  assert.deepEqual(closedMessages()[0].options, { triggerTurn: true, deliverAs: "followUp" });
+  assert.deepEqual(closedMessages()[0].options, { triggerTurn: true, deliverAs: "steer" });
 
   await waitUntil(() => completionMessagesOf(pi, jobId).length > 0);
   assert.equal(closedMessages().length, 1, "one closure notice per closed question");
@@ -4473,7 +4473,7 @@ test("wiring: a child session asks its own direct child through the tool it regi
   assert.equal(question.details.jobId, grandchildJobId);
   assert.equal(question.details.direction, "to-child");
   assert.equal(question.details.question, "which schema?");
-  assert.deepEqual(deliveredToGrandchild[0].options, { triggerTurn: true, deliverAs: "followUp" });
+  assert.deepEqual(deliveredToGrandchild[0].options, { triggerTurn: true, deliverAs: "steer" });
   assert.match(
     asked.content[0].text,
     new RegExp(question.details.questionId),
@@ -4503,7 +4503,7 @@ test("wiring: a child session asks its own direct child through the tool it regi
   assert.equal(answer.details.direction, "to-child");
   assert.equal(answer.details.answer, "the v3 schema");
   assert.match(answer.content, /the v3 schema/);
-  assert.deepEqual(answerMessages()[0].options, { triggerTurn: true, deliverAs: "followUp" });
+  assert.deepEqual(answerMessages()[0].options, { triggerTurn: true, deliverAs: "steer" });
 
   await settleRunningJob(childPi, grandchildJobId);
   await settleRunningJob(parentPi, childJobId);

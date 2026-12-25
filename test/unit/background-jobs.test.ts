@@ -1199,7 +1199,7 @@ test("callback: answerQuestion delivers the answer into the child's live session
   assert.match(delivered.content, /yes, the src one/);
   assert.equal(delivered.details.questionId, "Q1001");
   assert.equal(delivered.details.direction, "from-child");
-  assert.deepEqual(messages[0].options, { triggerTurn: true, deliverAs: "followUp" });
+  assert.deepEqual(messages[0].options, { triggerTurn: true, deliverAs: "steer" });
   assert.deepEqual(registry.get(job.id)?.callback, {
     asked: 1,
     answered: 1,
@@ -1342,7 +1342,7 @@ test("askChild: opens a question against a direct child and delivers it into the
   assert.match(delivered.content, /may I deploy\?/);
   assert.equal(delivered.details.questionId, "Q1001");
   assert.equal(delivered.details.direction, "to-child");
-  assert.deepEqual(messages[0].options, { triggerTurn: true, deliverAs: "followUp" });
+  assert.deepEqual(messages[0].options, { triggerTurn: true, deliverAs: "steer" });
 
   // Open on the job under its own id, and the counters still count only the
   // questions the job's child asked its caller: this one is the caller's.

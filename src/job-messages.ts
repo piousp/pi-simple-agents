@@ -244,18 +244,21 @@ function questionDetails(job: JobSnapshot, pending: JobQuestionPending): Subagen
 // DELIVERY_OPTIONS_BY_STATUS is copied in buildJobCompletionMessage: it is
 // handed to pi.sendMessage and belongs to the host from then on. triggerTurn
 // is the point of the message — a question nobody is woken for would just sit
-// there unread — and followUp queues behind an in-flight turn instead of
-// interrupting it, exactly like the completion message.
+// there unread — and steer lands it after the current tool calls and before
+// the next model call, so a long-running child reads the question mid-task
+// instead of at the end of its run.
 export function buildChildQuestionMessage(
   job: JobSnapshot,
   pending: JobQuestionPending,
-): { message: SubagentQuestionMessage; options: { triggerTurn: true; deliverAs: "followUp" } } {
+): { message: SubagentQuestionMessage; options: { triggerTurn: true; deliverAs: "steer" } } {
   const header = `Subagent job ${job.id} (${job.task.agent}) is waiting for an answer:`;
-  // The hint verbatim, then this message's own two sentences around it: what
-  // the answer does, and that leaving the question alone is legitimate.
+  // The hint verbatim, then this message's own sentences around it: what the
+  // answer does, that the task continues unchanged, and that leaving the
+  // question alone is legitimate.
   const instruction =
     `${answerHint(pending.id)} ` +
     "What you send is delivered to the child as the answer to its question. " +
+    "Answer with that one call and then continue the work you were doing unchanged. " +
     "If no answer is needed, do nothing: the question closes when the job settles or is cancelled.";
 
   return {
@@ -265,7 +268,7 @@ export function buildChildQuestionMessage(
       display: true,
       details: questionDetails(job, pending),
     },
-    options: { triggerTurn: true, deliverAs: "followUp" },
+    options: { triggerTurn: true, deliverAs: "steer" },
   };
 }
 
@@ -301,7 +304,7 @@ export function buildQuestionClosedMessage(
   job: JobSnapshot,
   pending: JobQuestionPending,
   reason: QuestionCloseReason,
-): { message: SubagentQuestionClosedMessage; options: { triggerTurn: true; deliverAs: "followUp" } } {
+): { message: SubagentQuestionClosedMessage; options: { triggerTurn: true; deliverAs: "steer" } } {
   const header = `Question ${pending.id} to job ${job.id} (${job.task.agent}) closed without an answer: ${CLOSED_REASON_TEXT[reason]}.`;
   return {
     message: {
@@ -318,7 +321,7 @@ export function buildQuestionClosedMessage(
         reason,
       },
     },
-    options: { triggerTurn: true, deliverAs: "followUp" },
+    options: { triggerTurn: true, deliverAs: "steer" },
   };
 }
 
@@ -347,7 +350,7 @@ export function buildAnswerMessage(
   job: JobSnapshot,
   pending: JobQuestionPending,
   answer: string,
-): { message: SubagentAnswerMessage; options: { triggerTurn: true; deliverAs: "followUp" } } {
+): { message: SubagentAnswerMessage; options: { triggerTurn: true; deliverAs: "steer" } } {
   const header = pending.direction === "from-child"
     ? `Subagent job ${job.id} (${job.task.agent}) answered question ${pending.id}:`
     : `Question ${pending.id} to job ${job.id} (${job.task.agent}) was answered:`;
@@ -366,7 +369,7 @@ export function buildAnswerMessage(
         answer,
       },
     },
-    options: { triggerTurn: true, deliverAs: "followUp" },
+    options: { triggerTurn: true, deliverAs: "steer" },
   };
 }
 
@@ -375,11 +378,12 @@ export function buildAnswerMessage(
 export function buildParentQuestionMessage(
   job: JobSnapshot,
   pending: JobQuestionPending,
-): { message: SubagentQuestionMessage; options: { triggerTurn: true; deliverAs: "followUp" } } {
+): { message: SubagentQuestionMessage; options: { triggerTurn: true; deliverAs: "steer" } } {
   const header = `Job ${job.id}'s caller asks you a question:`;
   const instruction =
     `${answerHint(pending.id)} ` +
     "What you send is delivered to the caller as the answer to its question. " +
+    "Answer with that one call and then continue your task unchanged. " +
     "If no answer is needed, do nothing: the question closes when the job settles or is cancelled.";
   return {
     message: {
@@ -388,6 +392,6 @@ export function buildParentQuestionMessage(
       display: true,
       details: questionDetails(job, pending),
     },
-    options: { triggerTurn: true, deliverAs: "followUp" },
+    options: { triggerTurn: true, deliverAs: "steer" },
   };
 }

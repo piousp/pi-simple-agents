@@ -217,7 +217,7 @@ test("buildQuestionClosedMessage: names why the question ended, per reason", () 
     direction: "from-child",
     reason: "job-settled",
   });
-  assert.deepEqual(settledMsg.options, { triggerTurn: true, deliverAs: "followUp" });
+  assert.deepEqual(settledMsg.options, { triggerTurn: true, deliverAs: "steer" });
 
   const cancelledMsg = buildQuestionClosedMessage(job, pending, "job-cancelled");
   assert.match(cancelledMsg.message.content, /Q1001/);
@@ -274,7 +274,7 @@ test("buildAnswerMessage: quotes the answer verbatim for both directions", () =>
     direction: "from-child",
     answer: "use A\nand keep the header",
   });
-  assert.deepEqual(childAnswer.options, { triggerTurn: true, deliverAs: "followUp" });
+  assert.deepEqual(childAnswer.options, { triggerTurn: true, deliverAs: "steer" });
 
   const parentAnswer = buildAnswerMessage(job, toChild, "the v2 schema");
   assert.equal(parentAnswer.message.customType, "subagent-answer");
@@ -288,7 +288,7 @@ test("buildAnswerMessage: quotes the answer verbatim for both directions", () =>
     direction: "to-child",
     answer: "the v2 schema",
   });
-  assert.deepEqual(parentAnswer.options, { triggerTurn: true, deliverAs: "followUp" });
+  assert.deepEqual(parentAnswer.options, { triggerTurn: true, deliverAs: "steer" });
 });
 
 // T4: the same message in the other direction: a child is told its caller asks
@@ -321,7 +321,7 @@ test("buildParentQuestionMessage: tells the child its caller asks, with the ques
     questionId: "Q1002",
     direction: "to-child",
   });
-  assert.deepEqual(options, { triggerTurn: true, deliverAs: "followUp" });
+  assert.deepEqual(options, { triggerTurn: true, deliverAs: "steer" });
 });
 
 // T3: the coordinator learns which child is waiting, what it asked, and which
@@ -363,7 +363,7 @@ test("buildChildQuestionMessage: carries the question id and direction and the s
     questionId: "Q1001",
     direction: "from-child",
   });
-  assert.deepEqual(options, { triggerTurn: true, deliverAs: "followUp" });
+  assert.deepEqual(options, { triggerTurn: true, deliverAs: "steer" });
 });
 
 test("buildJobCompletionMessage: errored (infrastructure) header carries the exception, no run", () => {

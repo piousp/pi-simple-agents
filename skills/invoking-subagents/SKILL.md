@@ -143,7 +143,10 @@ child's side of the contract. A top-level session has no caller to ask, so there
 and a nested job — a grandchild — is never a target from above it.
 
 The question lands in the other session as a `subagent-question` message carrying the job, the
-agent, the direction and the question verbatim, plus the line that says how to answer it. The
+agent, the direction and the question verbatim, plus the line that says how to answer it. It is
+delivered with `steer` semantics: at the next turn boundary, after the current tool calls finish
+and before the next model call, without aborting anything in flight, so a long-running child reads
+it mid-task and is told to answer with that one call and continue its task unchanged. The
 answer comes back as a `subagent-answer` message with the answer verbatim, and it is the whole of
 what the other side receives. [ALWAYS] answer when the decision actually matters: the asking run
 carried on without it, and only that message delivers it.

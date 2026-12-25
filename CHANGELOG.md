@@ -2,6 +2,7 @@
 
 ## 1.10.0
 
+- Fix: `subagent-question`, `subagent-answer` and `subagent-question-closed` messages are delivered with `steer` semantics instead of `followUp`, so a long-running child reads a question at its next turn boundary mid-task instead of at the end of its run; the question message also tells the receiver to answer with that one call and continue its task unchanged.
 - New: question ids come from one counter shared by the whole process, `Q1001` and up, so one id names exactly one question even when two are asked in the same millisecond.
 - New: a job's callback block lists every question open on it with its own id and direction, and records each closed question's own outcome by id, so more than one question can be open on a job at a time.
 - Breaking: `subagent_callback` is the one question tool and neither direction blocks. `action: "ask"` returns the question id at once and the answer arrives later as a message in the asker's session; `timeoutMs` is gone.
