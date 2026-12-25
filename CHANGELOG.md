@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.10.0
+
+- New: question ids come from one counter shared by the whole process, `Q1001` and up, so one id names exactly one question even when two are asked in the same millisecond.
+
 ## 1.9.0
 
 - Breaking: the package now requires pi 1.8.0 or later. Each settled job records its usage with `pi.appendUsage`, called directly, so a host older than 1.8.0 fails on the first settle rather than only missing the feature; `DEFAULT_TIMEOUT_MS` is also gone from the public exports.
