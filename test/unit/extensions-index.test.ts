@@ -13,7 +13,7 @@ import { validateSubagentParams } from "../../src/validate.ts";
 import { buildSubagentCallText } from "../../src/render-call.ts";
 import { createProgressTracker } from "../../src/progress.ts";
 import { jobNotFoundText, NO_JOBS_TEXT, NESTED_JOBS_NOTE } from "../../src/job-view.ts";
-import { SUBAGENT_JOB_TOOL_NAME } from "../../src/extension-binding.ts";
+import { SUBAGENT_CALLBACK_TOOL_NAME, SUBAGENT_JOB_TOOL_NAME } from "../../src/extension-binding.ts";
 import { SUBAGENT_JOB_DESCRIPTION } from "../../src/tool-description.ts";
 import { buildSubagentResultText } from "../../src/render-result.ts";
 import { childSessionDir } from "../../src/subagent-session.ts";
@@ -4265,6 +4265,140 @@ test("wiring: a child job settling with the caller's question open delivers one 
 
   await waitUntil(() => completionMessagesOf(pi, jobId).length > 0);
   assert.equal(closedMessages().length, 1, "one closure notice per closed question");
+});
+
+// T39: the child's own downward edge. The copy injected into a child answers and
+// asks its launcher; asking one of the child's OWN direct children has to go
+// through the tool the child session's own extension instance registered, which
+// is the one that session's extensionRunner holds. Grandchildren are reached on
+// the same contract, one level down, and no party waits for the other.
+test("wiring: a child session asks its own direct child through the tool it registered for itself and the answer reaches the child's session", async (t) => {
+  const fixture = makeAgentFixture(t);
+  writeFixtureAgent(fixture, "wiring-downward", [
+    "name: wiring-downward",
+    "description: fixture agent that asks its own direct child",
+    "tools: [subagent]",
+  ]);
+  const parentPi = makeFakePi();
+  const childPi = makeFakePi();
+  const deliveredToGrandchild: Array<{ message: unknown; options: unknown }> = [];
+  type InjectedTool = {
+    name: string;
+    execute: (id: string, params: unknown, signal: unknown) => Promise<{ content: Array<{ type: string; text: string }>; isError?: boolean }>;
+  };
+  let childTools: InjectedTool[] = [];
+  let grandchildTools: InjectedTool[] = [];
+  let childPrompted = false;
+  let grandchildPrompted = false;
+
+  // The parent's launch creates the child session; that session's own extension
+  // instance is childPi, so its extensionRunner resolves the tool childPi
+  // registered.
+  const createChildSession = async (options: Record<string, unknown>) => {
+    childTools = (options.customTools ?? []) as InjectedTool[];
+    const { session } = hangingStreamingSession();
+    const prompt = (session as any).prompt;
+    (session as any).extensionRunner = {
+      hasHandlers: () => false,
+      emit: async () => {},
+      getToolDefinition: (name: string) => (name === SUBAGENT_CALLBACK_TOOL_NAME ? childPi.tools.get(name) : undefined),
+    };
+    (session as any).prompt = () => {
+      childPrompted = true;
+      return prompt();
+    };
+    return { session };
+  };
+  const createGrandchildSession = async (options: Record<string, unknown>) => {
+    grandchildTools = (options.customTools ?? []) as InjectedTool[];
+    const { session } = hangingStreamingSession();
+    const prompt = (session as any).prompt;
+    (session as any).sendCustomMessage = async (message: unknown, sendOptions: unknown) => {
+      deliveredToGrandchild.push({ message, options: sendOptions });
+    };
+    (session as any).prompt = () => {
+      grandchildPrompted = true;
+      return prompt();
+    };
+    return { session };
+  };
+
+  await extensionFactory(parentPi as unknown as ExtensionAPI, undefined, createChildSession, fixture.paths);
+  await extensionFactory(childPi as unknown as ExtensionAPI, undefined, createGrandchildSession, fixture.paths);
+
+  const launchedChild = await parentPi.tool.execute(
+    "call-child-downward",
+    { agent: "wiring-downward", task: "ask your own child" },
+    undefined,
+    undefined,
+    fakeExecuteCtx({ cwd: fixture.cwd }),
+  );
+  const childJobId = (launchedChild.details as { jobId: string }).jobId;
+  await waitUntil(() => childPrompted);
+
+  const launchedGrandchild = await childPi.tool.execute(
+    "call-grandchild-downward",
+    { agent: "wiring-downward", task: "answer your caller" },
+    undefined,
+    undefined,
+    fakeExecuteCtx({ cwd: fixture.cwd }),
+  );
+  const grandchildJobId = (launchedGrandchild.details as { jobId: string }).jobId;
+  await waitUntil(() => grandchildPrompted);
+
+  const injectedIntoChild = childTools.find((tool) => tool.name === "subagent_callback");
+  assert.ok(injectedIntoChild, "the child holds the copy injected at launch");
+  const asked = await injectedIntoChild.execute(
+    "callback-ask-grandchild",
+    { action: "ask", to: grandchildJobId, question: "which schema?" },
+    undefined,
+  );
+  assert.equal(asked.isError, undefined, asked.content[0].text);
+
+  await waitUntil(() => deliveredToGrandchild.length === 1);
+  const question = deliveredToGrandchild[0].message as {
+    customType: string;
+    content: string;
+    details: { jobId: string; questionId: string; direction: string; question: string };
+  };
+  assert.equal(question.customType, SUBAGENT_QUESTION_MESSAGE_TYPE);
+  assert.equal(question.details.jobId, grandchildJobId);
+  assert.equal(question.details.direction, "to-child");
+  assert.equal(question.details.question, "which schema?");
+  assert.deepEqual(deliveredToGrandchild[0].options, { triggerTurn: true, deliverAs: "followUp" });
+  assert.match(
+    asked.content[0].text,
+    new RegExp(question.details.questionId),
+    "the asking child is told the id the grandchild's answer will name",
+  );
+
+  const injectedIntoGrandchild = grandchildTools.find((tool) => tool.name === "subagent_callback");
+  assert.ok(injectedIntoGrandchild, "the grandchild holds the copy injected at launch");
+  const answered = await injectedIntoGrandchild.execute(
+    "callback-answer-child",
+    { action: "answer", id: question.details.questionId, answer: "the v3 schema" },
+    undefined,
+  );
+  assert.equal(answered.isError, undefined, answered.content[0].text);
+
+  const answerMessages = () => childPi.sentMessages.filter(
+    (sent) => (sent.message as { customType?: string }).customType === SUBAGENT_ANSWER_MESSAGE_TYPE,
+  );
+  await waitUntil(() => answerMessages().length === 1);
+  const answer = answerMessages()[0].message as {
+    customType: string;
+    content: string;
+    details: { jobId: string; questionId: string; direction: string; answer: string };
+  };
+  assert.equal(answer.details.jobId, grandchildJobId);
+  assert.equal(answer.details.questionId, question.details.questionId);
+  assert.equal(answer.details.direction, "to-child");
+  assert.equal(answer.details.answer, "the v3 schema");
+  assert.match(answer.content, /the v3 schema/);
+  assert.deepEqual(answerMessages()[0].options, { triggerTurn: true, deliverAs: "followUp" });
+
+  await settleRunningJob(childPi, grandchildJobId);
+  await settleRunningJob(parentPi, childJobId);
 });
 
 // T17: the question message gets a renderer of its own, registered for its own

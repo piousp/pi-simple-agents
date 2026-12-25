@@ -207,11 +207,13 @@ async function answerQuestion(
   );
 }
 
+const CALLBACK_HOST_KEY = Symbol.for("pi-simple-agents.subagent-callback-tool-host");
+
 // The unified question tool. Its body is parameterized by the two host edges
 // rather than by a direction: which session it reaches is what the session
 // that called it decides, never a parameter of the call.
 export function createSubagentCallbackTool(host: CallbackToolHost): ToolDefinition {
-  return {
+  const tool: ToolDefinition = {
     name: SUBAGENT_CALLBACK_TOOL_NAME,
     label: "Subagent callback",
     description:
@@ -229,4 +231,13 @@ export function createSubagentCallbackTool(host: CallbackToolHost): ToolDefiniti
       return answerQuestion(host, parsed.value);
     },
   };
+  Object.defineProperty(tool, CALLBACK_HOST_KEY, { value: host });
+  return tool;
+}
+
+/** The host a callback tool was built with, readable across module copies. */
+export function callbackHostOf(tool: unknown): CallbackToolHost | undefined {
+  if (typeof tool !== "object" || tool === null) return undefined;
+  const host = (tool as Record<symbol, unknown>)[CALLBACK_HOST_KEY];
+  return typeof host === "object" && host !== null ? (host as CallbackToolHost) : undefined;
 }
