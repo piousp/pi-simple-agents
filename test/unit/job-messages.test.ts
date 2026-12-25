@@ -230,6 +230,26 @@ test("buildQuestionClosedMessage: names why the question ended, per reason", () 
   assert.equal(endedMsg.message.details.reason, "session-ended");
 });
 
+// T38: when the session that asked the question is the one that ended, nobody
+// is left to answer it: the notice names the launching session and leaves the
+// decision with the asker's own judgement.
+test("buildQuestionClosedMessage: a question its launching session left open tells the asker to decide on its own", () => {
+  const pending = { id: "Q1004", question: "may I drop the table?", askedAt: 1_500, direction: "from-child" as const };
+  const job = runningSnapshot({ callback: { asked: 1, answered: 0, settled: [{ id: "Q1004", outcome: "cancelled" }] } });
+
+  const { message } = buildQuestionClosedMessage(job, pending, "session-ended");
+
+  assert.match(
+    message.content,
+    /launching session/,
+    `the notice must name whose session ended: ${JSON.stringify(message.content)}`,
+  );
+  assert.match(message.content, /decide with what you have/, "the asker is left to decide with what it has");
+  assert.match(message.content, /Q1004/);
+  assert.equal(message.details.reason, "session-ended");
+  assert.equal(message.details.direction, "from-child");
+});
+
 // T5: the answer message carries the answer verbatim, and its details say
 // which question it answers and which way that question travelled.
 test("buildAnswerMessage: quotes the answer verbatim for both directions", () => {

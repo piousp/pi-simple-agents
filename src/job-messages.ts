@@ -293,7 +293,7 @@ export interface SubagentQuestionClosedMessage {
 const CLOSED_REASON_TEXT: Record<QuestionCloseReason, string> = {
   "job-settled": "the job settled before the question was answered",
   "job-cancelled": "the job was cancelled before the question was answered",
-  "session-ended": "the session that asked the question ended before it was answered; decide with what you have",
+  "session-ended": "the launching session ended before the question was answered; decide with what you have",
 };
 
 // The closure notice: which question closed, why, then the question itself.

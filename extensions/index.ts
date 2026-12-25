@@ -13,8 +13,8 @@ import { createRenderSubagentCall, renderSubagentResult, renderSubagentResultMes
 import { runSingleTask, RUN_INDEX } from "../src/task-runner.ts";
 import { validateSubagentParams, resolveAgent, invocationOverrideOf, applyInvocationOverride } from "../src/validate.ts";
 import type { SubagentParams as ValidatedSubagentParams, ValidationResult } from "../src/validate.ts";
-import { buildSubagentToolResult, buildSubagentAckResult, buildJobCompletionMessage, buildChildQuestionMessage, buildAnswerMessage, SUBAGENT_RESULT_MESSAGE_TYPE, SUBAGENT_QUESTION_MESSAGE_TYPE, type SubagentJobMessageDetails } from "../src/job-messages.ts";
-import { createJobRegistry, createSettleBarrier, isActive, type JobQuestionPending, type JobSnapshot, type SettledJob, type JobTask } from "../src/background-jobs.ts";
+import { buildSubagentToolResult, buildSubagentAckResult, buildJobCompletionMessage, buildChildQuestionMessage, buildAnswerMessage, buildQuestionClosedMessage, SUBAGENT_RESULT_MESSAGE_TYPE, SUBAGENT_QUESTION_MESSAGE_TYPE, type SubagentJobMessageDetails } from "../src/job-messages.ts";
+import { createJobRegistry, createSettleBarrier, isActive, type JobQuestionPending, type JobSnapshot, type QuestionCloseReason, type SettledJob, type JobTask } from "../src/background-jobs.ts";
 import { createJobWidget } from "../src/job-widget.ts";
 import { buildJobListText, buildJobStatusText, buildSubagentSessionText, buildSubagentStatusText, buildHelpText, parseSubagentsCommand, describeCancelResult, describeInjectResult, describeClearResult, jobNotFoundText, NO_JOBS_TEXT, resolveAutoTarget, resolveActiveTarget, ambiguousJobsText, buildRelaunchCandidatesText, buildRelaunchResultText, resolveRelaunchTarget, relaunchNotFoundText, notContinuableText, consumedOrphanText, noTaskText, agentNameNotOnDiskText, isConsumedOrphan, outOfRangeRelaunchFields, NO_RETRYABLE_RUNS_TEXT, NO_CONTINUABLE_RUNS_TEXT, type SubagentStatusAccumulator, type RelaunchKind } from "../src/job-view.ts";
 import { toAggregatedUsage, type RunUsage } from "../src/usage.ts";
@@ -239,6 +239,19 @@ export function deliverAnswer(
   answer: string,
 ): void {
   const { message, options } = buildAnswerMessage(job, pending, answer);
+  pi.sendMessage(message, options);
+}
+
+// The registry's onQuestionClosed hook, sibling of deliverAnswer: the closure
+// and its reason are assembled in src/job-messages.ts and sent into this
+// session here.
+export function deliverQuestionClosed(
+  pi: Pick<ExtensionAPI, "sendMessage">,
+  job: JobSnapshot,
+  pending: JobQuestionPending,
+  reason: QuestionCloseReason,
+): void {
+  const { message, options } = buildQuestionClosedMessage(job, pending, reason);
   pi.sendMessage(message, options);
 }
 
@@ -512,6 +525,9 @@ export default async function (
     // Fired when the child of one of this session's jobs answers a question
     // this session asked it: the answer arrives as a message in this session.
     onAnswer: (job, pending, answer) => deliverAnswer(pi, job, pending, answer),
+    // Fired when a question this session asked closes with nobody answering
+    // it: the closure and its reason arrive as a message in this session.
+    onQuestionClosed: (job, pending, reason) => deliverQuestionClosed(pi, job, pending, reason),
   });
   const activeRunAgents = () =>
     new Map(jobs.list().filter((j) => isActive(j.state)).map((j) => [j.runId, j.task.agent] as const));

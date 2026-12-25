@@ -7,6 +7,7 @@
 - Breaking: `subagent_callback` is the one question tool and neither direction blocks. `action: "ask"` returns the question id at once and the answer arrives later as a message in the asker's session; `timeoutMs` is gone.
 - Behavior change: `subagent_job` `steer` and `followUp` against a job with an open question inject into the live session and leave the question open. They are interventions again, and the `answered` outcome they used to report is gone.
 - New: a parent asks a direct child mid-run with `subagent_callback` `action: "ask"` and the job id in `to`. The question lands in the child's session as a message and the answer reaches the parent's session as a message, the parent's call returning at once.
+- New: an unanswered question closes when its job settles or is cancelled, or when the session that owns it ends, and the asker is told in its own session why it closed. There is no timeout to configure.
 
 ## 1.9.0
 

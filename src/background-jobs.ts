@@ -134,6 +134,12 @@ export interface JobRegistryDeps {
       answered by that child, fired with the answer verbatim so the asker's
       session can be told. */
   onAnswer?: (job: JobSnapshot, pending: JobQuestionPending, answer: string) => void;
+  /** Notification that a question this session asked a job's child closed
+      without an answer, with the reason it closed under. A question the job's
+      child asked has its asker in the child's session, which this registry
+      cannot reach: it fires nothing, and that asker learns of the closure
+      from the error a late answer gets. */
+  onQuestionClosed?: (job: JobSnapshot, pending: JobQuestionPending, reason: QuestionCloseReason) => void;
   maxRecent?: number;
   /** Mints each job's id. The production wiring passes the process-wide hub's
       mintJobId (src/job-tree.ts), which is what keeps ids unique when a child
@@ -393,6 +399,18 @@ export function createJobRegistry(deps: JobRegistryDeps): JobRegistry {
     }
   }
 
+  // Same containment as notifyQuestion: a throwing handler can neither break
+  // the job nor fail the transition that closed the question.
+  function notifyQuestionClosed(record: JobRecord, pending: PendingQuestion, reason: QuestionCloseReason): void {
+    if (deps.onQuestionClosed === undefined) return;
+    if (pending.direction !== "to-child") return;
+    try {
+      deps.onQuestionClosed(toSnapshot(record), toPendingSnapshot(pending), reason);
+    } catch (err) {
+      warn(`onQuestionClosed handler threw: ${toErrorMessage(err)}`);
+    }
+  }
+
   // Closes a job's open question under its own outcome and drops it from the
   // record: a second close or a late answer arriving afterwards finds nothing
   // to do. No onChange here — the caller's own transition emits once.
@@ -410,9 +428,13 @@ export function createJobRegistry(deps: JobRegistryDeps): JobRegistry {
   }
 
   // Every open question of a job that is going away, closed in one pass under
-  // the outcome that job's own transition gives them.
-  function settleOpenQuestions(record: JobRecord, outcome: SettledQuestion["outcome"]): void {
-    for (const pending of [...record.pending]) settleQuestion(record, pending, outcome);
+  // the outcome and the reason that job's own transition gives them. Each
+  // closure is announced: an answer is not what closed these.
+  function settleOpenQuestions(record: JobRecord, outcome: SettledQuestion["outcome"], reason: QuestionCloseReason): void {
+    for (const pending of [...record.pending]) {
+      settleQuestion(record, pending, outcome);
+      notifyQuestionClosed(record, pending, reason);
+    }
   }
 
   function finalizeSettle(record: JobRecord, state: Extract<JobState, { settledAt: number }>): void {
@@ -424,7 +446,7 @@ export function createJobRegistry(deps: JobRegistryDeps): JobRegistry {
     record.live = null;
     // Same belt-and-braces for an open question: a job that settles still
     // waiting on an answer would leave nothing behind to explain its ending.
-    settleOpenQuestions(record, "closed");
+    settleOpenQuestions(record, "closed", "job-settled");
     // `whenIdle()` waiters must be released on every settle, closed or not —
     // only the onSettled/onChange *notifications* are suppressed post-shutdown
     // (emitChange already no-ops internally when closed). A whenIdle() caller
@@ -561,7 +583,7 @@ export function createJobRegistry(deps: JobRegistryDeps): JobRegistry {
       record.controller.abort();
       // The question dies with the run: closing it under this job's own
       // outcome leaves nothing open on a job nobody can answer any more.
-      settleOpenQuestions(record, "cancelled");
+      settleOpenQuestions(record, "cancelled", "job-cancelled");
       emitChange();
     }
     return { kind: "cancelling", job: toSnapshot(record) };
@@ -664,7 +686,9 @@ export function createJobRegistry(deps: JobRegistryDeps): JobRegistry {
     return { kind: "asked", job: toSnapshot(record), question: pending };
   }
 
-  function cancelAll(): void {
+  // `closeReason` is the reason the closure notices of the questions this pass
+  // releases carry.
+  function cancelAll(closeReason: QuestionCloseReason = "job-cancelled"): void {
     // Only a running->cancelling transition is a real change; re-processing a
     // job that's already cancelling (e.g. shutdown() called twice, or the
     // settle barrier's abort path firing after a user cancel) must not emit a
@@ -680,7 +704,7 @@ export function createJobRegistry(deps: JobRegistryDeps): JobRegistry {
       // now, so it is released as cancelled even on an already-cancelling job
       // (its channel may have asked after the transition).
       if (record.pending.length > 0) {
-        settleOpenQuestions(record, "cancelled");
+        settleOpenQuestions(record, "cancelled", closeReason);
         changed = true;
       }
     }
@@ -688,7 +712,7 @@ export function createJobRegistry(deps: JobRegistryDeps): JobRegistry {
   }
 
   function shutdown(): void {
-    cancelAll();
+    cancelAll("session-ended");
     closed = true;
   }
 

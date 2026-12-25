@@ -17,7 +17,7 @@ import { SUBAGENT_JOB_TOOL_NAME } from "../../src/extension-binding.ts";
 import { SUBAGENT_JOB_DESCRIPTION } from "../../src/tool-description.ts";
 import { buildSubagentResultText } from "../../src/render-result.ts";
 import { childSessionDir } from "../../src/subagent-session.ts";
-import { SUBAGENT_ANSWER_MESSAGE_TYPE, SUBAGENT_QUESTION_MESSAGE_TYPE, SUBAGENT_RESULT_MESSAGE_TYPE } from "../../src/job-messages.ts";
+import { SUBAGENT_ANSWER_MESSAGE_TYPE, SUBAGENT_QUESTION_CLOSED_MESSAGE_TYPE, SUBAGENT_QUESTION_MESSAGE_TYPE, SUBAGENT_RESULT_MESSAGE_TYPE } from "../../src/job-messages.ts";
 import type { SessionHistory } from "../../src/session-history.ts";
 import type { AgentConfig } from "../../src/agents.ts";
 import type { AgentRegistryPaths } from "../../src/agent-registry.ts";
@@ -4195,6 +4195,76 @@ test("wiring: asking a nested job and answering an unknown question id are each 
 
   await waitUntil(() => completionMessagesOf(parent, directId).length > 0);
   await waitUntil(() => completionMessagesOf(nestedSessionPi, nestedId).length > 0);
+});
+
+// T37: the closure notice end to end. A question the caller asked a direct
+// child and that the child never answered is reported once, into the caller's
+// own session, when that job ends — naming the question's id and the reason it
+// closed under.
+test("wiring: a child job settling with the caller's question open delivers one subagent-question-closed message naming the reason", async (t) => {
+  const fixture = makeAgentFixture(t);
+  writeFixtureAgent(fixture, "wiring-unanswered", [
+    "name: wiring-unanswered",
+    "description: fixture agent its parent asks and that never answers",
+    "tools: [subagent]",
+  ]);
+  const pi = makeFakePi();
+  const delivered: Array<{ message: unknown; options: unknown }> = [];
+  let unblock: (() => void) | undefined;
+  let childPrompted = false;
+  const createSession = async () => {
+    const { session } = hangingStreamingSession();
+    (session as any).sendCustomMessage = async (message: unknown, sendOptions: unknown) => {
+      delivered.push({ message, options: sendOptions });
+    };
+    (session as any).prompt = () => new Promise<void>((resolve) => {
+      childPrompted = true;
+      unblock = resolve;
+    });
+    return { session };
+  };
+  await extensionFactory(pi as unknown as ExtensionAPI, undefined, createSession, fixture.paths);
+
+  const ctx = fakeExecuteCtx({ cwd: fixture.cwd });
+  const launched = await pi.tool.execute("call-ask-unanswered", { agent: "wiring-unanswered", task: "await my question" }, undefined, undefined, ctx);
+  const jobId = (launched.details as { jobId: string }).jobId;
+  await waitUntil(() => childPrompted);
+
+  const registered = pi.tools.get("subagent_callback");
+  const asked = await registered.execute(
+    "callback-ask-unanswered",
+    { action: "ask", to: jobId, question: "which schema?" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert.equal(asked.isError, undefined);
+  await waitUntil(() => delivered.length === 1);
+  const question = delivered[0].message as { details: { questionId: string } };
+
+  // The child ends its run without ever answering: the question it left open
+  // closes, and this session is told why.
+  unblock?.();
+
+  const closedMessages = () => pi.sentMessages.filter(
+    (sent) => (sent.message as { customType?: string }).customType === SUBAGENT_QUESTION_CLOSED_MESSAGE_TYPE,
+  );
+  await waitUntil(() => closedMessages().length === 1);
+  const closed = closedMessages()[0].message as {
+    customType: string;
+    content: string;
+    details: { jobId: string; questionId: string; direction: string; reason: string };
+  };
+  assert.equal(closed.customType, "subagent-question-closed");
+  assert.equal(closed.details.jobId, jobId);
+  assert.equal(closed.details.questionId, question.details.questionId);
+  assert.equal(closed.details.direction, "to-child");
+  assert.equal(closed.details.reason, "job-settled");
+  assert.match(closed.content, /which schema\?/);
+  assert.deepEqual(closedMessages()[0].options, { triggerTurn: true, deliverAs: "followUp" });
+
+  await waitUntil(() => completionMessagesOf(pi, jobId).length > 0);
+  assert.equal(closedMessages().length, 1, "one closure notice per closed question");
 });
 
 // T17: the question message gets a renderer of its own, registered for its own

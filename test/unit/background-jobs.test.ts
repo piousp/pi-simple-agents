@@ -1475,6 +1475,105 @@ test("callback channel: answers unknown and closed ids explicitly and never touc
   await registry.whenIdle();
 });
 
+// A registry that records every closure notice it fires: the job, the id of
+// the question that closed and the reason it closed under.
+function registryWatchingClosures() {
+  const clock = makeClock();
+  const hub = createJobTreeHub();
+  const closed: Array<{ jobId: string; questionId: string; reason: string }> = [];
+  const registry = createJobRegistry({
+    now: clock.now,
+    onSettled: () => {},
+    onChange: () => {},
+    onQuestionClosed: (job, pending, reason) => closed.push({ jobId: job.id, questionId: pending.id, reason }),
+    mintJobId: hub.mintJobId,
+    mintQuestionId: hub.mintQuestionId,
+  });
+  return { registry, closed };
+}
+
+// T35: a question the caller asked its child closes when that child's job ends,
+// and this session is told why: a job that settles closes it under the settled
+// reason, a job cancelled mid-question under the cancelled one.
+test("callback: a caller question closes when its child job settles or is cancelled and the closure names the reason", async () => {
+  const settling = registryWatchingClosures();
+  const { api } = fakeLive();
+  const asked = await startCallbackJob(settling.registry, api);
+  assert.equal((await settling.registry.askChild(asked.job.id, "may I deploy?")).kind, "asked");
+
+  asked.d.resolve(sampleRunResult("scout", "x"));
+  await settling.registry.whenIdle();
+
+  assert.deepEqual(settling.closed, [{ jobId: asked.job.id, questionId: "Q1001", reason: "job-settled" }]);
+  assert.deepEqual(settling.registry.get(asked.job.id)?.callback, {
+    asked: 0,
+    answered: 0,
+    settled: [{ id: "Q1001", outcome: "closed" }],
+  });
+
+  const cancelling = registryWatchingClosures();
+  const { api: cancelApi } = fakeLive();
+  const cancelled = await startCallbackJob(cancelling.registry, cancelApi);
+  assert.equal((await cancelling.registry.askChild(cancelled.job.id, "may I deploy?")).kind, "asked");
+
+  assert.equal(cancelling.registry.cancel(cancelled.job.id).kind, "cancelling");
+
+  assert.deepEqual(cancelling.closed, [{ jobId: cancelled.job.id, questionId: "Q1001", reason: "job-cancelled" }]);
+  assert.deepEqual(cancelling.registry.get(cancelled.job.id)?.callback, {
+    asked: 0,
+    answered: 0,
+    settled: [{ id: "Q1001", outcome: "cancelled" }],
+  });
+
+  cancelled.d.resolve(sampleRunResult("scout", "x"));
+  await cancelling.registry.whenIdle();
+});
+
+// T36: the launching session going away closes what it still had open — the
+// child's question under the outcome of a cancelled job, its own question the
+// same way, announced under the reason the session ended — and a late answer
+// to either is refused with the closure the record kept.
+test("shutdown: a question left open closes with its outcome, the session's own question is announced, and a late answer is refused", async () => {
+  const { registry, closed } = registryWatchingClosures();
+  const { api } = fakeLive();
+  const childSide = await startCallbackJob(registry, api);
+  assert.equal(openQuestion(childSide.io, "which file?"), "Q1001");
+  const callerSide = await startCallbackJob(registry, api);
+  assert.equal((await registry.askChild(callerSide.job.id, "may I deploy?")).kind, "asked");
+
+  registry.shutdown();
+
+  // The session's own question is announced under the reason its session
+  // ended; the child's question has its asker in the child's session, which
+  // this registry cannot reach, so nothing is announced for it.
+  assert.deepEqual(closed, [{ jobId: callerSide.job.id, questionId: "Q1002", reason: "session-ended" }]);
+  assert.deepEqual(registry.get(childSide.job.id)?.callback, {
+    asked: 1,
+    answered: 0,
+    settled: [{ id: "Q1001", outcome: "cancelled" }],
+  });
+  assert.deepEqual(registry.get(callerSide.job.id)?.callback, {
+    asked: 0,
+    answered: 0,
+    settled: [{ id: "Q1002", outcome: "cancelled" }],
+  });
+
+  // A late answer is refused either way: the child's own id through the
+  // registry, the caller's id through the channel of the job it was asked on.
+  const late = await registry.answerQuestion("Q1001", "use A");
+  assert.equal(late.kind, "closed");
+  assert.equal(late.kind === "closed" ? late.outcome : undefined, "cancelled");
+  assert.deepEqual(callerSide.io.callback.answer("Q1002", "after 18:00"), {
+    kind: "closed",
+    questionId: "Q1002",
+    outcome: "cancelled",
+  });
+
+  childSide.d.resolve(sampleRunResult("scout", "x"));
+  callerSide.d.resolve(sampleRunResult("scout", "y"));
+  await registry.whenIdle();
+});
+
 // --- settle barrier ---
 
 function fakeRegistry(opts: { hasRunning: boolean; whenIdle: () => Promise<void> }) {
