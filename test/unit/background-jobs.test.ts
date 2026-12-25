@@ -1679,6 +1679,79 @@ test("callback: a child's question is recorded answered while its answer message
   await plain.registry.whenIdle();
 });
 
+// T49: an answer whose delivery rejects after its job settled or was cancelled
+// keeps the ending that transition would have given the question: it is never
+// put back open on a job nobody can answer any more.
+test("callback: an answer that fails after its job settled or was cancelled records the question's own closed ending instead of reopening it", async () => {
+  const settling = harness();
+  const settleLive = controlledLive();
+  const settledChild = await startCallbackJob(settling.registry, settleLive.api);
+  assert.equal(openQuestion(settledChild.io, "which file?"), "Q1001");
+  const rejectedBySettle = settling.registry.answerQuestion("Q1001", "use A");
+
+  settledChild.d.resolve(sampleRunResult("scout", "x"));
+  await settling.registry.whenIdle();
+  settleLive.release(true);
+
+  assert.equal((await rejectedBySettle).kind, "failed");
+  assert.deepEqual(settling.registry.get(settledChild.job.id)?.callback, {
+    asked: 1,
+    answered: 0,
+    settled: [{ id: "Q1001", outcome: "closed" }],
+  });
+
+  const cancelling = harness();
+  const cancelLive = controlledLive();
+  const cancelledChild = await startCallbackJob(cancelling.registry, cancelLive.api);
+  assert.equal(openQuestion(cancelledChild.io, "which file?"), "Q1001");
+  const rejectedByCancel = cancelling.registry.answerQuestion("Q1001", "use A");
+
+  assert.equal(cancelling.registry.cancel(cancelledChild.job.id).kind, "cancelling");
+  cancelLive.release(true);
+
+  assert.equal((await rejectedByCancel).kind, "failed");
+  assert.deepEqual(cancelling.registry.get(cancelledChild.job.id)?.callback, {
+    asked: 1,
+    answered: 0,
+    settled: [{ id: "Q1001", outcome: "cancelled" }],
+  });
+
+  cancelledChild.d.resolve(sampleRunResult("scout", "x"));
+  await cancelling.registry.whenIdle();
+});
+
+// T50: an ask whose delivery rejects leaves the record as if the question had
+// never opened, even when its job settled or was cancelled inside the delivery
+// window: neither an open question nor the ending that window recorded for it
+// stays behind.
+test("askChild: a failed ask whose question closed inside the delivery window leaves the record as if it had never opened", async () => {
+  const settling = harness();
+  const settleLive = controlledLive();
+  const settledChild = await startCallbackJob(settling.registry, settleLive.api);
+  const rejectedBySettle = settling.registry.askChild(settledChild.job.id, "may I deploy?");
+
+  settledChild.d.resolve(sampleRunResult("scout", "x"));
+  await settling.registry.whenIdle();
+  settleLive.release(true);
+
+  assert.equal((await rejectedBySettle).kind, "failed");
+  assert.deepEqual(settling.registry.get(settledChild.job.id)?.callback, undefined);
+
+  const cancelling = harness();
+  const cancelLive = controlledLive();
+  const cancelledChild = await startCallbackJob(cancelling.registry, cancelLive.api);
+  const rejectedByCancel = cancelling.registry.askChild(cancelledChild.job.id, "may I deploy?");
+
+  assert.equal(cancelling.registry.cancel(cancelledChild.job.id).kind, "cancelling");
+  cancelLive.release(true);
+
+  assert.equal((await rejectedByCancel).kind, "failed");
+  assert.deepEqual(cancelling.registry.get(cancelledChild.job.id)?.callback, undefined);
+
+  cancelledChild.d.resolve(sampleRunResult("scout", "x"));
+  await cancelling.registry.whenIdle();
+});
+
 // --- settle barrier ---
 
 function fakeRegistry(opts: { hasRunning: boolean; whenIdle: () => Promise<void> }) {

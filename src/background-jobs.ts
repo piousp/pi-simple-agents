@@ -429,20 +429,30 @@ export function createJobRegistry(deps: JobRegistryDeps): JobRegistry {
 
   // Undoes an answered record: drops its settled entry, decrements `answered`
   // when the question is the child's, and reopens the question at its old
-  // position.
+  // position while its job still runs. A job that settled or was cancelled
+  // while the answer was being delivered reopens nothing: the question keeps
+  // the ending that transition gave it, and nobody is left to answer it.
   function reopenQuestion(record: JobRecord, pending: PendingQuestion, at: number): void {
     const index = record.settled.findIndex((entry) => entry.id === pending.id && entry.outcome === "answered");
     if (index === -1) return;
     record.settled.splice(index, 1);
     if (pending.direction === "from-child") record.answered -= 1;
-    record.pending.splice(at, 0, pending);
+    if (record.state.status === "running") {
+      record.pending.splice(at, 0, pending);
+      return;
+    }
+    const cancelled = record.state.status === "cancelling" || record.state.status === "cancelled";
+    record.settled.push({ id: pending.id, outcome: cancelled ? "cancelled" : "closed" });
   }
 
-  // Drops a question from the record's open list; a question the record
-  // already closed is left alone.
+  // Drops a question from the record's open list and any ending already
+  // recorded for its id: a delivery that failed leaves the record as if the
+  // question had never opened, even when a settle landed in that window.
   function withdrawQuestion(record: JobRecord, pending: PendingQuestion): void {
     const index = record.pending.indexOf(pending);
     if (index !== -1) record.pending.splice(index, 1);
+    const settledIndex = record.settled.findIndex((entry) => entry.id === pending.id);
+    if (settledIndex !== -1) record.settled.splice(settledIndex, 1);
   }
 
   // Every open question of a job that is going away, closed in one pass under

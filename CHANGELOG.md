@@ -14,6 +14,7 @@
 - Fix: a question the caller asked a child is on the job's callback block while its message is being delivered and gone again when that delivery fails, and a child's question is recorded answered before its answer message is delivered and reopened when that delivery fails, so a job settling inside either window no longer loses the question.
 - Fix: a question that closes because its session ended announces nothing — its asker is the session that is ending — so a shutdown writes no closure notice into the terminating session.
 - Fix: the `subagent-question` block says how to answer with the shared `answerHint` (`subagent_callback`), and no longer prints the retired `steer`/`followUp` and timeout instruction.
+- Fix: a question whose answer fails to deliver after its job settled or was cancelled keeps that job's own ending instead of reopening, and a question the caller asked whose failed delivery closed it leaves no trace on the record.
 
 ## 1.9.0
 
