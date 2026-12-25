@@ -11,6 +11,9 @@
 - New: a child asks its own direct children through the `subagent_callback` tool its own session registers, so grandchildren are reached transitively on the same contract.
 - Fix: `disallowedTools: subagent_callback` and `pi-simple-agents.disallowChildCallback` keep withholding the tool now that every session's extension registers it, excluding both the injected copy and the session-registered one.
 - Fix: the `subagent` and `subagent_job` descriptions say `subagent_callback` carries `action: "ask"` and `action: "answer"` in both directions, and that `steer` and `followUp` never answer a question.
+- Fix: a question the caller asked a child is on the job's callback block while its message is being delivered and gone again when that delivery fails, and a child's question is recorded answered before its answer message is delivered and reopened when that delivery fails, so a job settling inside either window no longer loses the question.
+- Fix: a question that closes because its session ended announces nothing — its asker is the session that is ending — so a shutdown writes no closure notice into the terminating session.
+- Fix: the `subagent-question` block says how to answer with the shared `answerHint` (`subagent_callback`), and no longer prints the retired `steer`/`followUp` and timeout instruction.
 
 ## 1.9.0
 

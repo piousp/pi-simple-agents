@@ -121,7 +121,7 @@ function appendJobNode(state: FlattenState, job: JobSnapshot, level: number): vo
 
 export function createJobTreeHub(firstJobNumber: number = FIRST_JOB_NUMBER): JobTreeHub {
   let nextJobNumber = firstJobNumber;
-  let nextQuestionNumber = firstJobNumber;
+  let nextQuestionNumber = FIRST_JOB_NUMBER;
   const notes = new Map<string, JobTreeNote>();
   const published = new Map<string, readonly JobSnapshot[]>();
   // The SESSION is the weak reference, never the callback: a session owns its

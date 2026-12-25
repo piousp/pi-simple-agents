@@ -1,4 +1,7 @@
+import type { MessageRenderer } from "@earendil-works/pi-coding-agent";
+import { Box, Text } from "@earendil-works/pi-tui";
 import type { JobSnapshot, SettledQuestion } from "./background-jobs.ts";
+import { answerHint, type SubagentQuestionMessageDetails } from "./job-messages.ts";
 
 export type QuestionDisplayStatus = "pending" | "answered" | "closed" | "cancelled";
 
@@ -84,4 +87,49 @@ const STATUS_VIEWS: Record<QuestionDisplayStatus, QuestionStatusView> = {
 /** The background and title suffix every display status maps to. */
 export function questionStatusView(status: QuestionDisplayStatus): QuestionStatusView {
   return STATUS_VIEWS[status];
+}
+
+// The job snapshot a question message's status is resolved from, looked up by
+// the job id the message carries.
+export type GetQuestionJob = (id: string) => QuestionJobSource | undefined;
+
+// Renders the persisted subagent-question message as the block the host paints:
+// the title carrying the question's current status, the question itself, and
+// the line that says how to answer. The status is resolved from the live
+// snapshot on every paint, so the background follows the question as it
+// settles.
+export function createRenderQuestionMessage(getJob: GetQuestionJob): MessageRenderer<SubagentQuestionMessageDetails> {
+  return (message, _options, theme) => {
+    const details = message.details;
+    const who = details?.task?.agent ?? "subagent";
+    const job = details?.jobId ? ` \u00b7 job ${details.jobId}` : "";
+    const question = details?.question ?? (typeof message.content === "string" ? message.content : "");
+    const hint = details?.questionId ? theme.fg("dim", answerHint(details.questionId)) : undefined;
+
+    let builtFor: QuestionDisplayStatus | undefined;
+    const box = new Box(1, 1);
+
+    function build(status: QuestionDisplayStatus): void {
+      const view = questionStatusView(status);
+      const title = `${theme.fg("toolTitle", theme.bold(`subagent ${who} asks`))}${theme.fg("dim", `${job}${view.titleSuffix}`)}`;
+      box.setBgFn((t) => theme.bg(view.bgToken, t));
+      box.clear();
+      box.addChild(new Text(`${title}\n${question}${hint === undefined ? "" : `\n${hint}`}`, 0, 0));
+    }
+
+    return {
+      render: (width: number) => {
+        const status = resolveQuestionStatus(details, details?.jobId ? getJob(details.jobId) : undefined);
+        if (builtFor !== status) {
+          build(status);
+          builtFor = status;
+        }
+        return box.render(width);
+      },
+      invalidate: () => {
+        builtFor = undefined;
+        box.invalidate();
+      },
+    };
+  };
 }

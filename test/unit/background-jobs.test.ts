@@ -1529,11 +1529,12 @@ test("callback: a caller question closes when its child job settles or is cancel
   await cancelling.registry.whenIdle();
 });
 
-// T36: the launching session going away closes what it still had open — the
+// T4: the launching session going away closes what it still had open — the
 // child's question under the outcome of a cancelled job, its own question the
-// same way, announced under the reason the session ended — and a late answer
-// to either is refused with the closure the record kept.
-test("shutdown: a question left open closes with its outcome, the session's own question is announced, and a late answer is refused", async () => {
+// same way — and announces no closure at all, because the asker of a
+// session-ended question is the session that is ending. A late answer to either
+// is refused with the closure the record kept.
+test("shutdown: a question that closes because its session ended announces no closure and is recorded cancelled, and a late answer is refused", async () => {
   const { registry, closed } = registryWatchingClosures();
   const { api } = fakeLive();
   const childSide = await startCallbackJob(registry, api);
@@ -1543,10 +1544,7 @@ test("shutdown: a question left open closes with its outcome, the session's own 
 
   registry.shutdown();
 
-  // The session's own question is announced under the reason its session
-  // ended; the child's question has its asker in the child's session, which
-  // this registry cannot reach, so nothing is announced for it.
-  assert.deepEqual(closed, [{ jobId: callerSide.job.id, questionId: "Q1002", reason: "session-ended" }]);
+  assert.deepEqual(closed, []);
   assert.deepEqual(registry.get(childSide.job.id)?.callback, {
     asked: 1,
     answered: 0,
@@ -1572,6 +1570,113 @@ test("shutdown: a question left open closes with its outcome, the session's own 
   childSide.d.resolve(sampleRunResult("scout", "x"));
   callerSide.d.resolve(sampleRunResult("scout", "y"));
   await registry.whenIdle();
+});
+
+// A live session whose message deliveries wait for the test: each call parks
+// until release settles it, and a failed release rejects the delivery.
+function controlledLive() {
+  const messages: Array<{ message: unknown; options: unknown }> = [];
+  const parked: Array<(fail: boolean) => void> = [];
+  const api: LiveSessionApi = {
+    steer: async () => "queued",
+    followUp: async () => "queued",
+    sendCustomMessage: async (message, options) => {
+      messages.push({ message, options });
+      const outcome = deferred<boolean>();
+      parked.push(outcome.resolve);
+      if (await outcome.promise) throw new Error("message boom");
+    },
+  };
+  return {
+    api,
+    messages,
+    release: (fail = false) => {
+      assert.ok(parked.length > 0, "a delivery must be parked");
+      parked.shift()?.(fail);
+    },
+  };
+}
+
+// T2: the caller's question is on the record while its message is delivered, so
+// a settle landing in that window closes it like any other open question, and a
+// delivery that fails leaves nothing behind.
+test("callback: a caller's question is open while its message is being delivered, so a settle landing there closes it and a failed delivery leaves nothing open", async () => {
+  const settling = registryWatchingClosures();
+  const live = controlledLive();
+  const asked = await startCallbackJob(settling.registry, live.api);
+  const ask = settling.registry.askChild(asked.job.id, "may I deploy?");
+
+  asked.d.resolve(sampleRunResult("scout", "x"));
+  await settling.registry.whenIdle();
+  live.release();
+
+  const result = await ask;
+  assert.equal(result.kind, "asked");
+  assert.deepEqual(settling.closed, [{ jobId: asked.job.id, questionId: "Q1001", reason: "job-settled" }]);
+  assert.deepEqual(settling.registry.get(asked.job.id)?.callback, {
+    asked: 0,
+    answered: 0,
+    settled: [{ id: "Q1001", outcome: "closed" }],
+  });
+
+  const failing = harness();
+  const failingLive = controlledLive();
+  const child = await startCallbackJob(failing.registry, failingLive.api);
+  const rejected = failing.registry.askChild(child.job.id, "may I deploy?");
+  failingLive.release(true);
+
+  assert.equal((await rejected).kind, "failed");
+  assert.equal(failing.registry.get(child.job.id)?.callback, undefined);
+  child.d.resolve(sampleRunResult("scout", "x"));
+  await failing.registry.whenIdle();
+});
+
+// T3: the child's question is recorded answered while the answer message is
+// delivered, so a settle landing in that window finds nothing left open and a
+// delivery that rejects puts the question back for a retry.
+test("callback: a child's question is recorded answered while its answer message is being delivered, so a settle landing there leaves it answered and a failed delivery leaves it open for a retry", async () => {
+  const settling = registryWatchingClosures();
+  const live = controlledLive();
+  const asked = await startCallbackJob(settling.registry, live.api);
+  assert.equal(openQuestion(asked.io, "which file?"), "Q1001");
+  const answer = settling.registry.answerQuestion("Q1001", "use A");
+
+  asked.d.resolve(sampleRunResult("scout", "x"));
+  await settling.registry.whenIdle();
+  live.release();
+
+  assert.equal((await answer).kind, "answered");
+  assert.deepEqual(settling.registry.get(asked.job.id)?.callback, {
+    asked: 1,
+    answered: 1,
+    settled: [{ id: "Q1001", outcome: "answered" }],
+  });
+  assert.deepEqual(settling.closed, []);
+
+  const plain = harness();
+  const plainLive = controlledLive();
+  const child = await startCallbackJob(plain.registry, plainLive.api);
+  assert.equal(openQuestion(child.io, "which file?"), "Q1001");
+  const failing = plain.registry.answerQuestion("Q1001", "use A");
+  plainLive.release(true);
+
+  assert.equal((await failing).kind, "failed");
+  assert.deepEqual(plain.registry.get(child.job.id)?.callback, {
+    asked: 1,
+    answered: 0,
+    pending: [{ id: "Q1001", question: "which file?", askedAt: 1_000, direction: "from-child" }],
+  });
+
+  const retried = plain.registry.answerQuestion("Q1001", "use A");
+  plainLive.release();
+  assert.equal((await retried).kind, "answered");
+  assert.deepEqual(plain.registry.get(child.job.id)?.callback, {
+    asked: 1,
+    answered: 1,
+    settled: [{ id: "Q1001", outcome: "answered" }],
+  });
+  child.d.resolve(sampleRunResult("scout", "x"));
+  await plain.registry.whenIdle();
 });
 
 // --- settle barrier ---

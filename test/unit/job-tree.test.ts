@@ -42,15 +42,15 @@ test("mintJobId: two sessions of one hub take their ids from one counter, from S
 
 // --- mintQuestionId ---
 
-test("mintQuestionId: one hub takes its question ids from its own counter, from Q1001 up", () => {
-  const hub = createJobTreeHub();
+test("mintQuestionId: the question counter starts at Q1001 for every hub, whatever job number the hub was seeded with", () => {
+  const hub = createJobTreeHub(2001);
   assert.equal(typeof hub.mintQuestionId, "function");
+  assert.equal(hub.mintJobId(), "S2001");
   assert.equal(hub.mintQuestionId(), "Q1001");
   assert.equal(hub.mintQuestionId(), "Q1002");
-  assert.equal(hub.mintQuestionId(), "Q1003");
-  // The first job number seeds the question counter too, so a test keeps its
-  // question ids out of the already-minted range.
-  assert.equal(createJobTreeHub(2001).mintQuestionId(), "Q2001");
+  // The job-number seed stays out of the question counter: a default hub takes
+  // its question ids from the same Q1001.
+  assert.equal(createJobTreeHub().mintQuestionId(), "Q1001");
 });
 
 // --- attach ---

@@ -1,13 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  createRenderQuestionMessage,
   resolveQuestionStatus,
   questionStatusView,
   type QuestionDisplayStatus,
   type QuestionJobSource,
   type QuestionStatusView,
 } from "../../src/render-question.ts";
-import { createRenderSubagentQuestionMessage } from "../../src/render-extensions.ts";
 import { initialTaskProgress } from "../../src/progress.ts";
 import type { JobSnapshot, JobState } from "../../src/background-jobs.ts";
 import { SUBAGENT_QUESTION_MESSAGE_TYPE, type SubagentQuestionMessageDetails } from "../../src/job-messages.ts";
@@ -243,28 +243,42 @@ function renderQuestion(
   job: JobSnapshot | undefined,
   details: Partial<SubagentQuestionMessageDetails> = {},
 ): { render(width: number): string[]; invalidate(): void } {
-  const renderer = createRenderSubagentQuestionMessage((id) => (job?.id === id ? job : undefined));
+  const renderer = createRenderQuestionMessage((id) => (job?.id === id ? job : undefined));
   const component = renderer(questionMessage(details) as any, { expanded: false, outputPad: 1 } as any, markerTheme as any);
   assert.ok(component, "the question message renderer must return a component");
   return component as any;
 }
 
-// T12: a question nothing has settled yet carries the pending background and no
-// suffix, so the block reads exactly as the message did when it was sent.
-test("createRenderSubagentQuestionMessage: an unanswered question renders on the pending background", () => {
-  const text = renderQuestion(jobOf({ status: "running" })).render(RENDER_WIDTH).join("\n");
+// T6: the block says how to answer with the shared answerHint, and prints none
+// of the retired steer, followUp and timeout instruction.
+test("createRenderQuestionMessage: the question block says how to answer with the shared answerHint and no longer prints the retired steer, followUp or timeout instruction", () => {
+  const text = renderQuestion(undefined, { questionId: "Q1001" }).render(RENDER_WIDTH).join("\n");
   assert.match(text, /subagent scout asks/);
   assert.match(text, /\u00b7 job S1001/);
   assert.match(text, /may I deploy now\?/);
-  assert.match(text, /reply with subagent_job steer/);
+  assert.match(text, /Answer with the subagent_callback tool \u2014 action "answer", id Q1001\./);
   assert.match(text, /<bg:toolPendingBg>/);
   assert.doesNotMatch(text, /\u00b7 answered/);
   assert.doesNotMatch(text, /\u00b7 no answer/);
+  assert.doesNotMatch(text, /steer|followUp|time out/);
+});
+
+// T7: a message persisted without a question id carries nothing to answer by,
+// so its block prints no answer hint at all.
+test("createRenderQuestionMessage: a question message persisted without a question id renders its block without an answer hint", () => {
+  const text = renderQuestion(jobOf({ status: "running" }), { questionId: undefined as unknown as string })
+    .render(RENDER_WIDTH)
+    .join("\n");
+  assert.match(text, /subagent scout asks/);
+  assert.match(text, /\u00b7 job S1001/);
+  assert.match(text, /may I deploy now\?/);
+  assert.doesNotMatch(text, /subagent_callback/);
+  assert.doesNotMatch(text, /steer|followUp|time out/);
 });
 
 // T13: once the answer reached the child, the block says so and moves to the
 // success background — the answer is what the question was for.
-test("createRenderSubagentQuestionMessage: an answered question renders on the success background with its suffix", () => {
+test("createRenderQuestionMessage: an answered question renders on the success background with its suffix", () => {
   const job = jobOf({ status: "running" }, { asked: 1, answered: 1 });
   const text = renderQuestion(job, { questionId: "Q1" }).render(RENDER_WIDTH).join("\n");
   assert.match(text, /<bg:toolSuccessBg>/);
@@ -276,7 +290,7 @@ test("createRenderSubagentQuestionMessage: an answered question renders on the s
 // T14: the job moved on without an answer (the question timed out, or the run
 // settled under it). The block must not keep looking open: it goes to the error
 // background and says the question got no answer.
-test("createRenderSubagentQuestionMessage: a question settled without an answer renders on the error background", () => {
+test("createRenderQuestionMessage: a question settled without an answer renders on the error background", () => {
   const job = jobOf({ status: "running" }, { asked: 2, answered: 0, pending: [pendingById("Q2")] });
   const text = renderQuestion(job, { questionId: "Q1" }).render(RENDER_WIDTH).join("\n");
   assert.match(text, /<bg:toolErrorBg>/);
@@ -288,7 +302,7 @@ test("createRenderSubagentQuestionMessage: a question settled without an answer 
 // T15: the job was cancelled, so the question died with it. A cancellation is
 // not an answer, and the block has to say which of the two failure shapes this
 // one is — the same error background, its own suffix.
-test("createRenderSubagentQuestionMessage: a question its cancelled job left open renders as cancelled", () => {
+test("createRenderQuestionMessage: a question its cancelled job left open renders as cancelled", () => {
   const job = jobOf({
     status: "cancelled",
     settledAt: 2000,
@@ -307,11 +321,11 @@ test("createRenderSubagentQuestionMessage: a question its cancelled job left ope
 // component instance outlives the answer. It therefore re-reads the registry on
 // every paint: the same instance moves from pending to answered on its second
 // render, without the renderer being called again.
-test("createRenderSubagentQuestionMessage: one component re-resolves the status on each paint", () => {
+test("createRenderQuestionMessage: one component re-resolves the status on each paint", () => {
   const pending = jobOf({ status: "running" }, { asked: 1, answered: 0, pending: [pendingById("Q1")] });
   const answered = jobOf({ status: "running" }, { asked: 1, answered: 1 });
   let lookups = 0;
-  const renderer = createRenderSubagentQuestionMessage(() => (lookups++ === 0 ? pending : answered));
+  const renderer = createRenderQuestionMessage(() => (lookups++ === 0 ? pending : answered));
   const component = renderer(questionMessage() as any, { expanded: false, outputPad: 1 } as any, markerTheme as any) as any;
 
   const first = component.render(RENDER_WIDTH).join("\n");

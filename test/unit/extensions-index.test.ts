@@ -4321,6 +4321,60 @@ test("wiring: a child job settling with the caller's question open delivers one 
   assert.equal(closedMessages().length, 1, "one closure notice per closed question");
 });
 
+// T5: a session that ends with its own question to a child still open sends
+// nothing about that closure into itself — the asker is the session ending.
+test("wiring: a session shutting down with its own question open sends no subagent-question-closed message into the ending session", async (t) => {
+  const fixture = makeAgentFixture(t);
+  writeFixtureAgent(fixture, "wiring-shutdown-question", [
+    "name: wiring-shutdown-question",
+    "description: fixture agent its parent asks before the session ends",
+    "tools: [subagent]",
+  ]);
+  const pi = makeFakePi();
+  const delivered: Array<{ message: unknown; options: unknown }> = [];
+  let unblock: (() => void) | undefined;
+  let childPrompted = false;
+  const createSession = async () => {
+    const { session } = hangingStreamingSession();
+    (session as any).sendCustomMessage = async (message: unknown, sendOptions: unknown) => {
+      delivered.push({ message, options: sendOptions });
+    };
+    (session as any).prompt = () => new Promise<void>((resolve) => {
+      childPrompted = true;
+      unblock = resolve;
+    });
+    return { session };
+  };
+  await extensionFactory(pi as unknown as ExtensionAPI, undefined, createSession, fixture.paths);
+
+  const ctx = fakeExecuteCtx({ cwd: fixture.cwd });
+  const launched = await pi.tool.execute("call-ask-shutdown", { agent: "wiring-shutdown-question", task: "await my question" }, undefined, undefined, ctx);
+  const jobId = (launched.details as { jobId: string }).jobId;
+  await waitUntil(() => childPrompted);
+
+  const registered = pi.tools.get("subagent_callback");
+  const asked = await registered.execute(
+    "callback-ask-shutdown",
+    { action: "ask", to: jobId, question: "which schema?" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert.equal(asked.isError, undefined);
+  await waitUntil(() => delivered.length === 1);
+
+  await pi.handlers.get("session_shutdown")!({}, fakeCommandCtx());
+
+  const closedMessages = () => pi.sentMessages.filter(
+    (sent) => (sent.message as { customType?: string }).customType === SUBAGENT_QUESTION_CLOSED_MESSAGE_TYPE,
+  );
+  assert.deepEqual(closedMessages(), []);
+
+  unblock?.();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(closedMessages(), []);
+});
+
 // T39: the child's own downward edge. The copy injected into a child answers and
 // asks its launcher; asking one of the child's OWN direct children has to go
 // through the tool the child session's own extension instance registered, which
@@ -4455,16 +4509,12 @@ test("wiring: a child session asks its own direct child through the tool it regi
   await settleRunningJob(parentPi, childJobId);
 });
 
-// T17: the question message gets a renderer of its own, registered for its own
-// custom type. The registration now receives the product of
-// createRenderSubagentQuestionMessage, so the old identity assertion (the
-// registered function is the module-level constant) has nothing left to compare
-// against — and a copy that drifted from the shipped one would still be a
-// function. What must hold instead is the behavior a persisted message needs: a
-// renderer exists for the type, and a question whose job the registry no longer
-// holds (pruned, or asked in a previous session) renders in the state it was
-// sent in — pending, with no suffix.
-test("wiring: the subagent-question message renderer renders an unknown job's question as pending", async () => {
+// T8: the renderer the wiring registers for the subagent-question message is the
+// one that prints the shared answerHint for the question the message carries —
+// and none of the retired steer, followUp and timeout instruction. A question
+// whose job the registry no longer holds renders in the state it was sent in:
+// pending, with no suffix.
+test("wiring: the renderer registered for the subagent-question message prints the shared answerHint", async () => {
   const pi = makeFakePi();
   await extensionFactory(pi as unknown as ExtensionAPI);
 
@@ -4490,9 +4540,10 @@ test("wiring: the subagent-question message renderer renders an unknown job's qu
   assert.match(text, /subagent scout asks/);
   assert.match(text, /\u00b7 job S9999/);
   assert.match(text, /may I deploy now\?/);
-  assert.match(text, /reply with subagent_job steer/);
+  assert.match(text, /Answer with the subagent_callback tool \u2014 action "answer", id Q1001\./);
   assert.match(text, /bg:toolPendingBg/);
   assert.doesNotMatch(text, /\u00b7 answered|\u00b7 no answer|\u00b7 cancelled/);
+  assert.doesNotMatch(text, /steer|followUp|time out/);
 });
 
 test("wiring: a failed pi.appendUsage does not cost the settle its footer status line", async (t) => {

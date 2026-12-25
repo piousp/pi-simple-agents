@@ -9,7 +9,8 @@ import { MAX_TIMEOUT_MS, type RunAgentViaSdkOptions } from "../src/run.ts";
 import { SUBAGENT_TOOL_NAME, SUBAGENT_JOB_TOOL_NAME } from "../src/extension-binding.ts";
 import { answerOutcomeOfRegistry, askOutcomeOfRegistry, createSubagentCallbackTool } from "../src/callback-tool.ts";
 import { errorToolResult } from "../src/format-results.ts";
-import { createRenderSubagentCall, renderSubagentResult, renderSubagentResultMessage, createRenderSubagentQuestionMessage, type GetAgents } from "../src/render-extensions.ts";
+import { createRenderSubagentCall, renderSubagentResult, renderSubagentResultMessage, type GetAgents } from "../src/render-extensions.ts";
+import { createRenderQuestionMessage } from "../src/render-question.ts";
 import { runSingleTask, RUN_INDEX } from "../src/task-runner.ts";
 import { validateSubagentParams, resolveAgent, invocationOverrideOf, applyInvocationOverride } from "../src/validate.ts";
 import type { SubagentParams as ValidatedSubagentParams, ValidationResult } from "../src/validate.ts";
@@ -968,7 +969,7 @@ export default async function (
   // background follows the question as it settles.
   pi.registerMessageRenderer(
     SUBAGENT_QUESTION_MESSAGE_TYPE,
-    createRenderSubagentQuestionMessage((id) => jobs.get(id)),
+    createRenderQuestionMessage((id) => jobs.get(id)),
   );
 
   pi.registerCommand("subagents", {

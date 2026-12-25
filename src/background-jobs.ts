@@ -403,7 +403,7 @@ export function createJobRegistry(deps: JobRegistryDeps): JobRegistry {
   // the job nor fail the transition that closed the question.
   function notifyQuestionClosed(record: JobRecord, pending: PendingQuestion, reason: QuestionCloseReason): void {
     if (deps.onQuestionClosed === undefined) return;
-    if (pending.direction !== "to-child") return;
+    if (pending.direction !== "to-child" || reason === "session-ended") return;
     try {
       deps.onQuestionClosed(toSnapshot(record), toPendingSnapshot(pending), reason);
     } catch (err) {
@@ -425,6 +425,24 @@ export function createJobRegistry(deps: JobRegistryDeps): JobRegistry {
     // report the child's own questions.
     record.settled.push({ id: pending.id, outcome });
     if (outcome === "answered" && pending.direction === "from-child") record.answered += 1;
+  }
+
+  // Undoes an answered record: drops its settled entry, decrements `answered`
+  // when the question is the child's, and reopens the question at its old
+  // position.
+  function reopenQuestion(record: JobRecord, pending: PendingQuestion, at: number): void {
+    const index = record.settled.findIndex((entry) => entry.id === pending.id && entry.outcome === "answered");
+    if (index === -1) return;
+    record.settled.splice(index, 1);
+    if (pending.direction === "from-child") record.answered -= 1;
+    record.pending.splice(at, 0, pending);
+  }
+
+  // Drops a question from the record's open list; a question the record
+  // already closed is left alone.
+  function withdrawQuestion(record: JobRecord, pending: PendingQuestion): void {
+    const index = record.pending.indexOf(pending);
+    if (index !== -1) record.pending.splice(index, 1);
   }
 
   // Every open question of a job that is going away, closed in one pass under
@@ -627,9 +645,9 @@ export function createJobRegistry(deps: JobRegistryDeps): JobRegistry {
   // job of this session is reached without naming the job, and a question of
   // another session is simply unknown here. Only a question the job's child
   // asked is answered here: this session's own questions are the child's to
-  // answer, through its channel. The answer is delivered into the child's live
-  // session before the question is recorded, so a delivery that fails leaves
-  // the question open to be answered again.
+  // answer, through its channel. The question is recorded answered before the
+  // answer is delivered into the child's live session, and a delivery that
+  // rejects reopens it to be answered again.
   async function answerQuestion(questionId: string, answer: string): Promise<AnswerQuestionResult> {
     for (const record of jobs.values()) {
       const pending = record.pending.find((open) => open.id === questionId && open.direction === "from-child");
@@ -639,14 +657,17 @@ export function createJobRegistry(deps: JobRegistryDeps): JobRegistry {
       if (!api) {
         return { kind: "failed", job, questionId, error: "the job has no live session to deliver the answer to." };
       }
-      try {
-        const { message, options } = buildAnswerMessage(job, pending, answer);
-        await api.sendCustomMessage(message, options);
-      } catch (err) {
-        return { kind: "failed", job, questionId, error: toErrorMessage(err) };
-      }
+      const { message, options } = buildAnswerMessage(job, pending, answer);
+      const at = record.pending.indexOf(pending);
       settleQuestion(record, pending, "answered");
       emitChange();
+      try {
+        await api.sendCustomMessage(message, options);
+      } catch (err) {
+        reopenQuestion(record, pending, at);
+        emitChange();
+        return { kind: "failed", job: toSnapshot(record), questionId, error: toErrorMessage(err) };
+      }
       return { kind: "answered", job: toSnapshot(record), questionId };
     }
     // An id this registry minted and already closed: the answer arrived too
@@ -660,8 +681,8 @@ export function createJobRegistry(deps: JobRegistryDeps): JobRegistry {
   }
 
   // Asks a direct child job a question: the guards mirror inject()'s, the
-  // question is delivered into the child's live session, and only a delivery
-  // that succeeded leaves it open on the job.
+  // question is recorded on the job before its message is delivered into the
+  // child's live session, and a delivery that rejects withdraws it again.
   async function askChild(jobId: string, question: string): Promise<AskChildResult> {
     const record = jobs.get(jobId);
     if (!record) return { kind: "not-found", jobId };
@@ -675,14 +696,16 @@ export function createJobRegistry(deps: JobRegistryDeps): JobRegistry {
       askedAt: deps.now(),
       direction: "to-child",
     };
+    record.pending.push(pending);
+    emitChange();
     try {
       const { message, options } = buildParentQuestionMessage(toSnapshot(record), pending);
       await api.sendCustomMessage(message, options);
     } catch (err) {
+      withdrawQuestion(record, pending);
+      emitChange();
       return { kind: "failed", job: toSnapshot(record), error: toErrorMessage(err) };
     }
-    record.pending.push(pending);
-    emitChange();
     return { kind: "asked", job: toSnapshot(record), question: pending };
   }
 
