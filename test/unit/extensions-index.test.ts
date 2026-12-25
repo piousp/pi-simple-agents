@@ -3908,6 +3908,60 @@ test("subagent tool: the agent's denylist can revoke the callback tool, and revo
   await waitUntil(() => pi.sentMessages.length === 2); // both jobs settled: nothing left pending
 });
 
+// T41: every session's extension registers subagent_callback, so a child whose
+// injected copy is withheld would still reach the tool its own session
+// registered. The exclusion is what takes it away — under either switch — and
+// the withheld name is in neither the injected tools nor the allowlist.
+test("subagent tool: a child withheld the callback is handed no copy and no allowlisted name, and its session excludes it", async (t) => {
+  const withheldBySettings = makeAgentFixture(t);
+  writeFixtureAgent(withheldBySettings, "wiring-withheld", [
+    "name: wiring-withheld",
+    "description: fixture agent whose user turned the callback off",
+    "tools: [subagent]",
+  ]);
+  fs.writeFileSync(
+    withheldBySettings.paths.userSettingsPath,
+    JSON.stringify({ "pi-simple-agents": { disallowChildCallback: true } }),
+    "utf8",
+  );
+
+  const withheldByDenylist = makeAgentFixture(t);
+  writeFixtureAgent(withheldByDenylist, "wiring-withheld", [
+    "name: wiring-withheld",
+    "description: fixture agent that refuses the callback tool",
+    "tools: [subagent]",
+    "disallowedTools: [subagent_callback]",
+  ]);
+
+  for (const fixture of [withheldBySettings, withheldByDenylist]) {
+    const pi = makeFakePi();
+    const { launches, createSession } = relaunchLaunchCapture();
+    await extensionFactory(pi as unknown as ExtensionAPI, undefined, createSession, fixture.paths);
+
+    await pi.tool.execute(
+      "call-withheld-callback",
+      { agent: "wiring-withheld", task: "ask me something" },
+      undefined,
+      undefined,
+      fakeExecuteCtx({ cwd: fixture.cwd }),
+    );
+
+    await waitUntil(() => launches.length > 0);
+    const options = launches[0].sessionOptions as { customTools?: unknown; tools?: string[]; excludeTools?: string[] };
+    assert.equal(options.customTools, undefined, "the withheld copy is never injected");
+    assert.ok(
+      !(options.tools ?? []).includes("subagent_callback"),
+      `the withheld tool must not be enabled: ${JSON.stringify(options.tools)}`,
+    );
+    assert.ok(
+      (options.excludeTools ?? []).includes("subagent_callback"),
+      `the withheld tool must be excluded: ${JSON.stringify(options.excludeTools)}`,
+    );
+
+    await waitUntil(() => pi.sentMessages.length > 0); // the job settled: nothing left pending
+  }
+});
+
 // T25: every session registers subagent_callback with its own session edge, so
 // a session answers the questions its own children asked, by the id the
 // question message carried. The answer reaches the child's live session as a

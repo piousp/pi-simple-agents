@@ -433,3 +433,23 @@ test("resolveChildTools: the excluded names carry exactly the job tool the child
   assert.equal(maySpawn.grantJobTool, true);
   assert.deepEqual(maySpawn.excludeToolNames, []);
 });
+
+// T40: every session's extension registers subagent_callback, so withholding the
+// injected copy leaves the child with the tool its own session registered. The
+// exclusion is what takes it away, and it applies under either switch: the
+// settings-level opt-out and the agent's own denylist.
+test("resolveChildTools: a child that may not hold the callback has its name excluded so the session's own registered copy is gone too", () => {
+  const bySettings = resolveChildTools(agentWith({}), true);
+  assert.equal(bySettings.injectCallback, false);
+  assert.ok(
+    bySettings.excludeToolNames.includes("subagent_callback"),
+    `disallowChildCallback must exclude the name: ${JSON.stringify(bySettings.excludeToolNames)}`,
+  );
+
+  const byDenylist = resolveChildTools(agentWith({ disallowedTools: ["subagent_callback"] }), false);
+  assert.equal(byDenylist.injectCallback, false);
+  assert.ok(
+    byDenylist.excludeToolNames.includes("subagent_callback"),
+    `disallowedTools must exclude the name: ${JSON.stringify(byDenylist.excludeToolNames)}`,
+  );
+});

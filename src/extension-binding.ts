@@ -129,10 +129,11 @@ export interface ChildToolExtras {
   readonly budget: ConfiguredBudget | undefined;
   readonly grantJobTool: boolean;
   readonly extraToolNames: readonly string[];
-  /** Names the child session must exclude. The extension registers
-      `subagent_job` for every child, so one with no `tools:` list reaches it
-      whatever grantJobTool decided: naming it here is what makes a withhold
-      real. Empty when the child may spawn, because then nothing is taken away. */
+  /** Names the child session must exclude. The extension registers both
+      `subagent_job` and `subagent_callback` for every session, so a child with
+      no `tools:` list reaches either whatever the flags decided: naming a
+      withheld tool here is what makes the withhold real. Empty only when the
+      child is granted both. */
   readonly excludeToolNames: readonly string[];
 }
 
@@ -155,5 +156,9 @@ export function resolveChildTools(agent: AgentConfig, disallowChildCallback: boo
     ...(budget !== undefined ? [SUBAGENT_BUDGET_TOOL_NAME] : []),
     ...(grantJobTool ? [SUBAGENT_JOB_TOOL_NAME] : []),
   ];
-  return { injectCallback, budget, grantJobTool, extraToolNames, excludeToolNames: grantJobTool ? [] : [SUBAGENT_JOB_TOOL_NAME] };
+  const excludeToolNames = [
+    ...(injectCallback ? [] : [SUBAGENT_CALLBACK_TOOL_NAME]),
+    ...(grantJobTool ? [] : [SUBAGENT_JOB_TOOL_NAME]),
+  ];
+  return { injectCallback, budget, grantJobTool, extraToolNames, excludeToolNames };
 }
