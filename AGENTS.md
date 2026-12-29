@@ -28,7 +28,7 @@ There is no build step: `tsconfig.json` sets `noEmit` and the tests run the Type
 
 ## Changelog
 
-`CHANGELOG.md` is one short line per change, newest first, under a version heading, with a `Fix:`, `Performance:`, `Packaging:` or `Internal:` prefix when it applies. The internal notes are meant to be read by whoever upgrades: state the behavior change, not the refactor that produced it.
+`CHANGELOG.md` follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/): an `## [Unreleased]` section at the top, one `## [X.Y.Z] - YYYY-MM-DD` section per released version, one short line per change under `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed` or `Security`, and comparison links at the bottom. The notes are meant to be read by whoever upgrades: state the behavior change, not the refactor that produced it.
 
 ## Releasing
 

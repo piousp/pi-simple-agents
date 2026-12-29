@@ -2642,7 +2642,7 @@ The published tarball is limited by the `files` allowlist in `package.json`: `ex
 Publish procedure, in order:
 
 1. Bump `version` in `package.json` and `package-lock.json`, and add the matching
-   `CHANGELOG.md` entry. The workflow reads that `## <version>` section as the release notes, so an
+   `CHANGELOG.md` entry. The workflow reads that `## [<version>]` section as the release notes, so an
    empty or missing section fails the run instead of publishing an empty release.
 2. Commit and push to `main`. The workflow file and the package it publishes must be on `main`
    before the dispatch, because the provenance attestation points at that commit.
