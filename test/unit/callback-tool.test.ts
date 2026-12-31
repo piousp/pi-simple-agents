@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import type { AgentToolResult, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import type { AgentConfig } from "../../src/agents.ts";
 import { askOutcomeOfRegistry, createSubagentCallbackTool } from "../../src/callback-tool.ts";
@@ -18,6 +19,16 @@ test("description: tells the child the tool is injected at startup even when its
   // launch gave it anyway.
   assert.match(tool.description, /injected into every subagent session at startup/);
   assert.match(tool.description, /whether or not the agent's own tool list names it/);
+});
+
+// Every ask and every answer path hands the model the same result envelope: one
+// text block and the id of the question it names. Reading the module source,
+// that envelope is written once.
+test("the question result envelope is written once", () => {
+  const source = fs.readFileSync(new URL("../../src/callback-tool.ts", import.meta.url), "utf8");
+  const envelopes = source.match(/details: \{ questionId \}/g) ?? [];
+
+  assert.equal(envelopes.length, 1);
 });
 
 function textOf(result: AgentToolResult<unknown>): string {

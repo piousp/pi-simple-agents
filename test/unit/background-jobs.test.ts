@@ -97,6 +97,14 @@ test("registry: takes its ids from the injected minter, with no process-wide hub
   assert.doesNotMatch(source, /import[^;]*from "\.\/job-tree\.ts"/);
 });
 
+// A question of either direction lands on its job's open list the same way, so
+// the pending question is built and pushed in one place.
+test("the open-question construction is written once", () => {
+  const source = fs.readFileSync(new URL("../../src/background-jobs.ts", import.meta.url), "utf8");
+  assert.equal(source.match(/record\.pending\.push\(/g)?.length, 1);
+  assert.equal(source.match(/mintQuestionId\(\)/g)?.length, 1);
+});
+
 // Two registries of one process are what a parent session and its subagent
 // session hold, so both take their minter from the same hub: one id space has
 // to cover both, or two different jobs end up with the same id.

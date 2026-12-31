@@ -505,6 +505,18 @@ export function createJobRegistry(deps: JobRegistryDeps): JobRegistry {
     releaseIdleWaitersIfDone();
   }
 
+  // Puts a question on the record's open list under a fresh id.
+  function openQuestion(record: JobRecord, question: string, direction: QuestionDirection): PendingQuestion {
+    const pending: PendingQuestion = {
+      id: mintQuestionId(),
+      question,
+      askedAt: deps.now(),
+      direction,
+    };
+    record.pending.push(pending);
+    return pending;
+  }
+
   // Opens a child's question on the record: the id is minted, the counters and
   // the open list move, and the waiter — when the asker is blocked — is
   // registered before anything is announced.
@@ -513,13 +525,7 @@ export function createJobRegistry(deps: JobRegistryDeps): JobRegistry {
     question: string,
     waiter?: (outcome: ChannelAskOutcome) => void,
   ): PendingQuestion {
-    const pending: PendingQuestion = {
-      id: mintQuestionId(),
-      question,
-      askedAt: deps.now(),
-      direction: "from-child",
-    };
-    record.pending.push(pending);
+    const pending = openQuestion(record, question, "from-child");
     record.asked += 1;
     if (waiter !== undefined) waitingAsks.set(pending.id, waiter);
     emitChange();
@@ -739,13 +745,7 @@ export function createJobRegistry(deps: JobRegistryDeps): JobRegistry {
     if (record.state.status === "cancelling") return { kind: "cancelling", job: toSnapshot(record) };
     const api = record.live;
     if (!api) return { kind: "not-live", job: toSnapshot(record) };
-    const pending: PendingQuestion = {
-      id: mintQuestionId(),
-      question,
-      askedAt: deps.now(),
-      direction: "to-child",
-    };
-    record.pending.push(pending);
+    const pending = openQuestion(record, question, "to-child");
     emitChange();
     try {
       const { message, options } = buildParentQuestionMessage(toSnapshot(record), pending);

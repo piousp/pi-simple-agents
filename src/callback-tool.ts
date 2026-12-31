@@ -169,22 +169,17 @@ export function askOutcomeOfRegistry(jobId: string, result: AskChildResult): Ask
   return { ok: false, error: describeAskChildResult(jobId, result) };
 }
 
-// The one result shape an ask has: the id the question was opened under, which
-// is what the later answer message will name.
-function askedResult(questionId: string): AgentToolResult<unknown> {
+function questionToolResult(questionId: string, text: string): AgentToolResult<unknown> {
   return {
-    content: [{ type: "text", text: `Asked question ${questionId}. The answer arrives later, as a message in this session.` }],
+    content: [{ type: "text", text }],
     details: { questionId },
   };
 }
 
-// The one result shape a waiting ask has: the answer is this call's own result,
-// so nothing about the question arrives later as a message.
-function waitedAnswerResult(questionId: string, answer: string): AgentToolResult<unknown> {
-  return {
-    content: [{ type: "text", text: answer }],
-    details: { questionId },
-  };
+// The one result shape an ask has: the id the question was opened under, which
+// is what the later answer message will name.
+function askedResult(questionId: string): AgentToolResult<unknown> {
+  return questionToolResult(questionId, `Asked question ${questionId}. The answer arrives later, as a message in this session.`);
 }
 
 async function askQuestion(
@@ -214,14 +209,11 @@ async function askQuestion(
   if (params.wait === false) return askedResult(launcher.ask(params.question));
   const asked = await launcher.askAndWait(params.question);
   if (asked.kind === "closed") return errorToolResult(asked.error);
-  return waitedAnswerResult(asked.questionId, asked.answer);
+  return questionToolResult(asked.questionId, asked.answer);
 }
 
 function answeredResult(questionId: string): AgentToolResult<unknown> {
-  return {
-    content: [{ type: "text", text: `Answered question ${questionId}. The answer is on its way to whoever asked it.` }],
-    details: { questionId },
-  };
+  return questionToolResult(questionId, `Answered question ${questionId}. The answer is on its way to whoever asked it.`);
 }
 
 async function answerQuestion(
