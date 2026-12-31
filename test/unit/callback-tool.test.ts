@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import type { AgentToolResult, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import type { AgentConfig } from "../../src/agents.ts";
 import { askOutcomeOfRegistry, createSubagentCallbackTool } from "../../src/callback-tool.ts";
@@ -18,6 +19,56 @@ test("description: tells the child the tool is injected at startup even when its
   // launch gave it anyway.
   assert.match(tool.description, /injected into every subagent session at startup/);
   assert.match(tool.description, /whether or not the agent's own tool list names it/);
+});
+
+// The description is the model's only view of the wait contract before it
+// decides to call: an ask to the caller blocks by default, so a description
+// promising that no call waits would have the model plan around a call that
+// actually holds until the answer arrives.
+test("subagent_callback: the tool description states that an ask with no to waits for the answer inside the call, that wait false returns the id at once, and that an ask with to returns its id at once, and drops the retired no-call-waits sentence", () => {
+  const tool = createSubagentCallbackTool({});
+
+  assert.ok(
+    tool.description.includes('An "ask" with no "to" waits for the answer inside the call: the answer is the result of that same call, verbatim.'),
+    `the description states the default wait: ${tool.description}`,
+  );
+  assert.ok(
+    tool.description.includes('Pass "wait": false there for the question id at once and the answer as a later message.'),
+    `the description names the escape from the default: ${tool.description}`,
+  );
+  assert.ok(
+    tool.description.includes('An "ask" with "to" asks a direct child and returns the question id at once; "wait" is refused together with "to".'),
+    `the description states the child-ask direction: ${tool.description}`,
+  );
+  assert.doesNotMatch(tool.description, /no call waits/i);
+  assert.doesNotMatch(tool.description, /there is no timeout to wait out/i);
+});
+
+// The action schema is read beside the description when the model builds its
+// call: a schema saying an ask returns its id at once would contradict the
+// blocking default and the wait field its own description states.
+test("subagent_callback: the action schema description names both halves of the cycle and no longer says an ask returns its id at once", () => {
+  const tool = createSubagentCallbackTool({});
+  const schema = tool.parameters as unknown as {
+    properties?: Record<string, { description?: string }>;
+  };
+  const actionDescription = schema.properties?.action?.description ?? "";
+
+  assert.equal(
+    actionDescription,
+    'Which half of the cycle this call is: "ask" opens a question and "answer" answers an open question by id.',
+  );
+  assert.doesNotMatch(actionDescription, /returns its id at once/);
+});
+
+// Every ask and every answer path hands the model the same result envelope: one
+// text block and the id of the question it names. Reading the module source,
+// that envelope is written once.
+test("the question result envelope is written once", () => {
+  const source = fs.readFileSync(new URL("../../src/callback-tool.ts", import.meta.url), "utf8");
+  const envelopes = source.match(/details: \{ questionId \}/g) ?? [];
+
+  assert.equal(envelopes.length, 1);
 });
 
 function textOf(result: AgentToolResult<unknown>): string {
@@ -41,11 +92,11 @@ async function within<T>(ms: number, work: Promise<T>): Promise<T> {
   }
 }
 
-// T10: the definition is the model's whole view of this tool — the name it
+// T5: the definition is the model's whole view of this tool — the name it
 // calls, the label the host renders, the description it reads before deciding
 // to call, and the schema its arguments are validated against before execute
 // runs. All four are public surface, so all four are pinned here.
-test("subagent_callback: the definition keeps the tool name and declares action, to, question, id and answer, with no timeout", () => {
+test("subagent_callback: the definition exposes wait beside action, to, question, id and answer, and still no timeout", () => {
   const tool = createSubagentCallbackTool({});
   const schema = tool.parameters as unknown as {
     properties?: Record<string, unknown>;
@@ -55,21 +106,114 @@ test("subagent_callback: the definition keeps the tool name and declares action,
   assert.equal(tool.name, "subagent_callback");
   assert.ok(tool.label.trim().length > 0, "the host renders this label");
   assert.ok(tool.description.trim().length > 0, "the model decides when to call from this description");
-  assert.deepEqual(Object.keys(schema.properties ?? {}).sort(), ["action", "answer", "id", "question", "to"]);
+  assert.deepEqual(Object.keys(schema.properties ?? {}).sort(), ["action", "answer", "id", "question", "to", "wait"]);
   assert.deepEqual([...(schema.required ?? [])], ["action"], "only action is required: the rest belong to one action or the other");
   assert.equal("timeoutMs" in (schema.properties ?? {}), false, "the tool carries no timeout to configure");
 });
 
-// T11: an ask with no target in an injected copy goes to the session that
-// launched the run, and the call comes back with the question id at once: the
-// answer arrives later, as a message, so nothing here waits for it.
-test("subagent_callback: ask with no target opens the question on the launcher edge and returns its id at once", async () => {
-  const asked: string[] = [];
+// T6: `wait` is a rule about the caller's own ask. A question put to a direct
+// child job returns its id at once by construction, so a call asking to wait
+// on it would promise a wait that never happens: the pair is refused in the
+// validator and no edge ever sees the call.
+test("subagent_callback: wait together with to is a validation error and reaches no edge", async () => {
+  let edgeCalls = 0;
   const tool = createSubagentCallbackTool({
     launcher: {
-      ask: (question) => {
-        asked.push(question);
+      ask: () => {
+        edgeCalls += 1;
         return "Q1001";
+      },
+      askAndWait: async () => {
+        throw new Error("no waiting ask is expected in this test");
+      },
+      answer: async (questionId) => {
+        edgeCalls += 1;
+        return { kind: "unknown-question", questionId };
+      },
+    },
+    session: {
+      askChild: async (jobId) => {
+        edgeCalls += 1;
+        return { ok: false, error: `no job ${jobId} in this session` };
+      },
+      answerChildQuestion: async (questionId) => {
+        edgeCalls += 1;
+        return { kind: "unknown-question", questionId };
+      },
+    },
+  });
+
+  const result = await tool.execute(
+    "call-wait-to",
+    { action: "ask", to: "S1002", question: "which schema?", wait: false },
+    undefined,
+    undefined,
+    ctx,
+  );
+
+  assert.equal(result.isError, true);
+  assert.equal(
+    textOf(result),
+    '"wait" is only valid for an ask with no "to": a question put to a direct child job returns its id at once.',
+  );
+  assert.equal(edgeCalls, 0, "the refusal happens before any edge is asked");
+});
+
+// T7: the other two ways `wait` is malformed. It belongs to "ask" alone, so an
+// answer carrying it is refused; and a value that is neither true nor false
+// cannot say whether the call waits, so it is refused too. Both wordings are
+// literals here, not computed, and neither call reaches an edge.
+test("subagent_callback: wait on answer or a non-boolean wait is a validation error and reaches no edge", async () => {
+  let edgeCalls = 0;
+  const tool = createSubagentCallbackTool({
+    launcher: {
+      ask: () => {
+        edgeCalls += 1;
+        return "Q1001";
+      },
+      askAndWait: async () => {
+        throw new Error("no waiting ask is expected in this test");
+      },
+      answer: async (questionId) => {
+        edgeCalls += 1;
+        return { kind: "unknown-question", questionId };
+      },
+    },
+    session: {
+      askChild: async (jobId) => {
+        edgeCalls += 1;
+        return { ok: false, error: `no job ${jobId} in this session` };
+      },
+      answerChildQuestion: async (questionId) => {
+        edgeCalls += 1;
+        return { kind: "unknown-question", questionId };
+      },
+    },
+  });
+
+  const malformed: Array<{ params: Record<string, unknown>; wording: string }> = [
+    { params: { action: "answer", id: "Q1001", answer: "yes", wait: true }, wording: '"wait" is only valid for action "ask".' },
+    { params: { action: "ask", question: "x", wait: "yes" }, wording: '"wait" must be true or false.' },
+  ];
+  for (const { params, wording } of malformed) {
+    const result = await tool.execute("call-wait-malformed", params as never, undefined, undefined, ctx);
+    assert.equal(result.isError, true, `expected an error for ${JSON.stringify(params)}`);
+    assert.equal(textOf(result), wording);
+  }
+  assert.equal(edgeCalls, 0, "a malformed wait never opens or answers a question");
+});
+
+// T8: an ask with no target in an injected copy goes to the session that
+// launched the run and waits there: the answer the launcher hands back is that
+// same call's result, verbatim, and nothing about the question arrives later.
+test("subagent_callback: an ask with no target waits by default and the answer is that call's result verbatim", async () => {
+  const waited: string[] = [];
+  const tool = createSubagentCallbackTool({
+    launcher: {
+      ask: () => "Q9999",
+      askAndWait: async (question) => {
+        waited.push(question);
+        return { kind: "answered", questionId: "Q1001", answer: "use the v2 schema" };
       },
       answer: async (questionId) => ({ kind: "unknown-question", questionId }),
     },
@@ -78,8 +222,41 @@ test("subagent_callback: ask with no target opens the question on the launcher e
   const result = await within(1_000, tool.execute("call-ask", { action: "ask", question: "which branch?" }, undefined, undefined, ctx));
 
   assert.equal(result.isError, undefined);
+  assert.equal(textOf(result), "use the v2 schema");
+  assert.deepEqual(result.details, { questionId: "Q1001" });
+  assert.deepEqual(waited, ["which branch?"]);
+});
+
+// T12 of the wait plan: `wait: false` is the escape from that default. The
+// question still opens on the launcher edge, but the call comes back with its
+// id straight away and the answer is left to arrive as a message.
+test("subagent_callback: wait false on an ask with no target returns the question id at once", async () => {
+  const asked: string[] = [];
+  const waited: string[] = [];
+  const tool = createSubagentCallbackTool({
+    launcher: {
+      ask: (question) => {
+        asked.push(question);
+        return "Q1001";
+      },
+      askAndWait: async (question) => {
+        waited.push(question);
+        return { kind: "answered", questionId: "Q1001", answer: "use the v2 schema" };
+      },
+      answer: async (questionId) => ({ kind: "unknown-question", questionId }),
+    },
+  });
+
+  const result = await within(
+    1_000,
+    tool.execute("call-ask-nowait", { action: "ask", question: "which branch?", wait: false }, undefined, undefined, ctx),
+  );
+
+  assert.equal(result.isError, undefined);
   assert.match(textOf(result), /Q1001/);
+  assert.deepEqual(result.details, { questionId: "Q1001" });
   assert.deepEqual(asked, ["which branch?"]);
+  assert.deepEqual(waited, [], "wait false never blocks the call on the launcher edge");
 });
 
 // T12: a session that launched nothing has no caller to ask: the tool refuses
@@ -189,6 +366,9 @@ test("subagent_callback: answer tries the launcher edge first and reports the an
   const tool = createSubagentCallbackTool({
     launcher: {
       ask: () => "Q1001",
+      askAndWait: async () => {
+        throw new Error("no waiting ask is expected in this test");
+      },
       answer: async (questionId, answer) => {
         launcherCalls.push([questionId, answer]);
         return { kind: "answered", questionId };
@@ -220,6 +400,9 @@ test("subagent_callback: answer falls through to this session's own edge when th
   const tool = createSubagentCallbackTool({
     launcher: {
       ask: () => "Q1001",
+      askAndWait: async () => {
+        throw new Error("no waiting ask is expected in this test");
+      },
       answer: async (questionId) => {
         calls.push(`launcher:${questionId}`);
         return { kind: "unknown-question", questionId };
@@ -248,6 +431,9 @@ test("subagent_callback: answer with an id neither edge knows is an explicit err
   const tool = createSubagentCallbackTool({
     launcher: {
       ask: () => "Q1001",
+      askAndWait: async () => {
+        throw new Error("no waiting ask is expected in this test");
+      },
       answer: async (questionId) => ({ kind: "unknown-question", questionId }),
     },
     session: {
@@ -299,6 +485,9 @@ test("subagent_callback: a malformed call is refused before any edge is called",
       ask: () => {
         edgeCalls += 1;
         return "Q1001";
+      },
+      askAndWait: async () => {
+        throw new Error("no waiting ask is expected in this test");
       },
       answer: async (questionId) => {
         edgeCalls += 1;

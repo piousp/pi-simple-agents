@@ -112,11 +112,19 @@ export type ChannelAnswerResult =
   | { readonly kind: "unknown-question"; readonly questionId: string }
   | { readonly kind: "closed"; readonly questionId: string; readonly outcome: SettledQuestion["outcome"] };
 
+// How one question an asker waited on ended: answered with the answer text, or
+// closed without one under the outcome the record kept for it.
+export type ChannelAskOutcome =
+  | { readonly kind: "answered"; readonly questionId: string; readonly answer: string }
+  | { readonly kind: "closed"; readonly questionId: string; readonly outcome: SettledQuestion["outcome"] };
+
 // Per-job channel a run asks and answers through. The child asks through it and
 // the question id comes back at once; the child answers a question its caller
 // asked it by id.
 export interface CallbackChannel {
   ask(question: string): string;
+  /** Opens a question and holds the call open until it is answered or closed. */
+  askAndWait(question: string): Promise<ChannelAskOutcome>;
   answer(questionId: string, answer: string): ChannelAnswerResult;
 }
 
@@ -335,6 +343,9 @@ export function createJobRegistry(deps: JobRegistryDeps): JobRegistry {
   const maxRecent = deps.maxRecent ?? MAX_RECENT_JOBS;
   const mintQuestionId = deps.mintQuestionId ?? defaultMintQuestionId;
   const jobs = new Map<string, JobRecord>();
+  // The resolver of every question whose asker is blocked on its answer, by
+  // the id of the question it waits on.
+  const waitingAsks = new Map<string, (outcome: ChannelAskOutcome) => void>();
   let closed = false;
   let idleWaiters: Array<() => void> = [];
 
@@ -461,6 +472,7 @@ export function createJobRegistry(deps: JobRegistryDeps): JobRegistry {
   function settleOpenQuestions(record: JobRecord, outcome: SettledQuestion["outcome"], reason: QuestionCloseReason): void {
     for (const pending of [...record.pending]) {
       settleQuestion(record, pending, outcome);
+      resolveWaitingAsk(pending.id, { kind: "closed", questionId: pending.id, outcome });
       notifyQuestionClosed(record, pending, reason);
     }
   }
@@ -493,23 +505,50 @@ export function createJobRegistry(deps: JobRegistryDeps): JobRegistry {
     releaseIdleWaitersIfDone();
   }
 
+  // Puts a question on the record's open list under a fresh id.
+  function openQuestion(record: JobRecord, question: string, direction: QuestionDirection): PendingQuestion {
+    const pending: PendingQuestion = {
+      id: mintQuestionId(),
+      question,
+      askedAt: deps.now(),
+      direction,
+    };
+    record.pending.push(pending);
+    return pending;
+  }
+
+  // Opens a child's question on the record: the id is minted, the counters and
+  // the open list move, and the waiter — when the asker is blocked — is
+  // registered before anything is announced.
+  function openChildQuestion(
+    record: JobRecord,
+    question: string,
+    waiter?: (outcome: ChannelAskOutcome) => void,
+  ): PendingQuestion {
+    const pending = openQuestion(record, question, "from-child");
+    record.asked += 1;
+    if (waiter !== undefined) waitingAsks.set(pending.id, waiter);
+    emitChange();
+    notifyQuestion(record, pending);
+    return pending;
+  }
+
+  function resolveWaitingAsk(questionId: string, outcome: ChannelAskOutcome): void {
+    const waiter = waitingAsks.get(questionId);
+    if (waiter === undefined) return;
+    waitingAsks.delete(questionId);
+    waiter(outcome);
+  }
+
   // Per-job callback channel the run io hands to the tool injected into the
   // child: the child asks through it and answers the caller's question by id.
   function createCallbackChannel(record: JobRecord): CallbackChannel {
     return {
-      ask: (question) => {
-        const pending: PendingQuestion = {
-          id: mintQuestionId(),
-          question,
-          askedAt: deps.now(),
-          direction: "from-child",
-        };
-        record.pending.push(pending);
-        record.asked += 1;
-        emitChange();
-        notifyQuestion(record, pending);
-        return pending.id;
-      },
+      ask: (question) => openChildQuestion(record, question).id,
+      askAndWait: (question) =>
+        new Promise<ChannelAskOutcome>((resolve) => {
+          openChildQuestion(record, question, resolve);
+        }),
       answer: (questionId, answer) => {
         // The channel answers what this session's caller asked the job's child:
         // a question the child asked its caller is the other direction, and it
@@ -663,6 +702,12 @@ export function createJobRegistry(deps: JobRegistryDeps): JobRegistry {
       const pending = record.pending.find((open) => open.id === questionId && open.direction === "from-child");
       if (pending === undefined) continue;
       const job = toSnapshot(record);
+      if (waitingAsks.has(questionId)) {
+        settleQuestion(record, pending, "answered");
+        emitChange();
+        resolveWaitingAsk(questionId, { kind: "answered", questionId, answer });
+        return { kind: "answered", job: toSnapshot(record), questionId };
+      }
       const api = record.live;
       if (!api) {
         return { kind: "failed", job, questionId, error: "the job has no live session to deliver the answer to." };
@@ -700,13 +745,7 @@ export function createJobRegistry(deps: JobRegistryDeps): JobRegistry {
     if (record.state.status === "cancelling") return { kind: "cancelling", job: toSnapshot(record) };
     const api = record.live;
     if (!api) return { kind: "not-live", job: toSnapshot(record) };
-    const pending: PendingQuestion = {
-      id: mintQuestionId(),
-      question,
-      askedAt: deps.now(),
-      direction: "to-child",
-    };
-    record.pending.push(pending);
+    const pending = openQuestion(record, question, "to-child");
     emitChange();
     try {
       const { message, options } = buildParentQuestionMessage(toSnapshot(record), pending);

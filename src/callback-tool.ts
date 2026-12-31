@@ -1,6 +1,6 @@
 import { Type } from "typebox";
 import type { AgentToolResult, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import type { AnswerQuestionResult, AskChildResult, ChannelAnswerResult } from "./background-jobs.ts";
+import type { AnswerQuestionResult, AskChildResult, ChannelAnswerResult, ChannelAskOutcome } from "./background-jobs.ts";
 import { SUBAGENT_CALLBACK_TOOL_NAME } from "./extension-binding.ts";
 import { errorToolResult } from "./format-results.ts";
 import { describeAskChildResult } from "./job-view.ts";
@@ -35,8 +35,16 @@ export interface SessionQuestionEdge {
 // through the per-job channel its own job handed to the run.
 export interface LauncherQuestionEdge {
   ask(question: string): string;
+  askAndWait(question: string): Promise<LauncherAskOutcome>;
   answer(questionId: string, answer: string): Promise<AnswerOutcome>;
 }
+
+// What one ask the asker waits on reports back to the tool: the answer the
+// launcher handed back, or the closure that ended the question under its own
+// wording.
+export type LauncherAskOutcome =
+  | { readonly kind: "answered"; readonly questionId: string; readonly answer: string }
+  | { readonly kind: "closed"; readonly questionId: string; readonly error: string };
 
 // The two edges the one tool body is parameterized by. A session registers the
 // tool with its own edge; the copy injected into a subagent carries the edge
@@ -47,13 +55,13 @@ export interface CallbackToolHost {
 }
 
 export type CallbackParams =
-  | { readonly action: "ask"; readonly question: string; readonly to?: string }
+  | { readonly action: "ask"; readonly question: string; readonly to?: string; readonly wait?: boolean }
   | { readonly action: "answer"; readonly id: string; readonly answer: string };
 
 export const SubagentCallbackParams = Type.Object({
   action: Type.Union([Type.Literal("ask"), Type.Literal("answer")], {
     description:
-      'Which half of the cycle this call is: "ask" opens a question and returns its id at once, "answer" answers an open question by id.',
+      'Which half of the cycle this call is: "ask" opens a question and "answer" answers an open question by id.',
   }),
   to: Type.Optional(Type.String({
     description: 'The job id of the direct child to ask. Required for "ask" from a top-level session; unused by "answer".',
@@ -66,6 +74,9 @@ export const SubagentCallbackParams = Type.Object({
   })),
   answer: Type.Optional(Type.String({
     description: 'The answer for "answer", delivered verbatim to whoever asked. Required for "answer".',
+  })),
+  wait: Type.Optional(Type.Boolean({
+    description: 'Whether the call waits for the answer. Defaults to true for an "ask" with no "to": the answer is the result of that same call. Pass false to get the question id at once and read the answer later as a message. Not valid together with "to" or on "answer"; invalid values are rejected.',
   })),
 });
 
@@ -86,16 +97,26 @@ export function validateCallbackParams(raw: unknown): ValidationResult<CallbackP
     if (fields.to !== undefined && !isNotBlank(fields.to)) {
       return { ok: false, error: '"to" must be the job id of a direct child job.' };
     }
+    if (fields.wait !== undefined && typeof fields.wait !== "boolean") {
+      return { ok: false, error: '"wait" must be true or false.' };
+    }
+    if (fields.wait !== undefined && fields.to !== undefined) {
+      return { ok: false, error: '"wait" is only valid for an ask with no "to": a question put to a direct child job returns its id at once.' };
+    }
     return {
       ok: true,
       value: {
         action: "ask",
         question: fields.question,
         ...(fields.to === undefined ? {} : { to: fields.to }),
+        ...(fields.wait === undefined ? {} : { wait: fields.wait }),
       },
     };
   }
   if (fields.action === "answer") {
+    if (fields.wait !== undefined) {
+      return { ok: false, error: '"wait" is only valid for action "ask".' };
+    }
     if (!isNotBlank(fields.id)) {
       return { ok: false, error: '"id" must be the question id to answer, exactly as the question message carried it.' };
     }
@@ -136,6 +157,11 @@ export function answerOutcomeOfRegistry(result: AnswerQuestionResult): AnswerOut
   return { kind: "rejected", questionId: result.questionId, error: `the answer could not be delivered: ${result.error}` };
 }
 
+export function launcherAskOutcomeOfChannel(result: ChannelAskOutcome): LauncherAskOutcome {
+  if (result.kind === "answered") return { kind: "answered", questionId: result.questionId, answer: result.answer };
+  return { kind: "closed", questionId: result.questionId, error: closedQuestionError(result.questionId, result.outcome) };
+}
+
 // The same outcome for an ask of a direct child: the registry's own guard
 // chain, worded once in src/job-view.ts, is what the model reads as the error.
 export function askOutcomeOfRegistry(jobId: string, result: AskChildResult): AskOutcome {
@@ -143,18 +169,22 @@ export function askOutcomeOfRegistry(jobId: string, result: AskChildResult): Ask
   return { ok: false, error: describeAskChildResult(jobId, result) };
 }
 
-// The one result shape an ask has: the id the question was opened under, which
-// is what the later answer message will name.
-function askedResult(questionId: string): AgentToolResult<unknown> {
+function questionToolResult(questionId: string, text: string): AgentToolResult<unknown> {
   return {
-    content: [{ type: "text", text: `Asked question ${questionId}. The answer arrives later, as a message in this session.` }],
+    content: [{ type: "text", text }],
     details: { questionId },
   };
 }
 
+// The one result shape an ask has: the id the question was opened under, which
+// is what the later answer message will name.
+function askedResult(questionId: string): AgentToolResult<unknown> {
+  return questionToolResult(questionId, `Asked question ${questionId}. The answer arrives later, as a message in this session.`);
+}
+
 async function askQuestion(
   host: CallbackToolHost,
-  params: { question: string; to?: string },
+  params: { question: string; to?: string; wait?: boolean },
 ): Promise<AgentToolResult<unknown>> {
   // A target names a direct child job of this session: the question goes into
   // that child's live session, and the id comes back at once like any other
@@ -176,14 +206,14 @@ async function askQuestion(
       'this session has no caller to ask: pass the job id of a direct child job in "to".',
     );
   }
-  return askedResult(launcher.ask(params.question));
+  if (params.wait === false) return askedResult(launcher.ask(params.question));
+  const asked = await launcher.askAndWait(params.question);
+  if (asked.kind === "closed") return errorToolResult(asked.error);
+  return questionToolResult(asked.questionId, asked.answer);
 }
 
 function answeredResult(questionId: string): AgentToolResult<unknown> {
-  return {
-    content: [{ type: "text", text: `Answered question ${questionId}. The answer is on its way to whoever asked it.` }],
-    details: { questionId },
-  };
+  return questionToolResult(questionId, `Answered question ${questionId}. The answer is on its way to whoever asked it.`);
 }
 
 async function answerQuestion(
@@ -218,10 +248,14 @@ export function createSubagentCallbackTool(host: CallbackToolHost): ToolDefiniti
     label: "Subagent callback",
     description:
       'Ask the agent that launched this subagent a question, or answer the one it asked you. ' +
-      '"ask" returns the question id at once: no call waits for an answer, which arrives later as a message in the asking session. ' +
-      '"answer" answers an open question by the id its message carried. ' +
-      "Every question carries a process-unique id, so several may be open at once: put every point you need into a single message, not several. " +
-      "An unanswered question closes when its job settles or is cancelled, or when the session that owns it ends; there is no timeout to wait out \u2014 decide on your own with what you have. " +
+      'An "ask" with no "to" waits for the answer inside the call: the answer is the result of that same call, verbatim. ' +
+      'Pass "wait": false there for the question id at once and the answer as a later message. ' +
+      'An "ask" with "to" asks a direct child and returns the question id at once; "wait" is refused together with "to". ' +
+      'An "answer" answers an open question by the id its message carried. ' +
+      'Every question carries a process-unique id, so several may be open at once. ' +
+      'Put every point you need into a single message, not several: one id answers one question. ' +
+      "No timeout of its own bounds the wait. " +
+      "An unanswered question closes when its job settles, is cancelled, or the session that owns it ends; decide on your own with what you have. " +
       "This tool is injected into every subagent session at startup, whether or not the agent's own tool list names it: treat it as part of the launch contract, not as an optional tool of your role.",
     parameters: SubagentCallbackParams,
     execute: async (_toolCallId, rawParams) => {

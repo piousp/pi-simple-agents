@@ -21,7 +21,8 @@ export function createSubagentBudgetTool(state: RunBudgetState, now: () => numbe
     label: "Subagent budget",
     description:
       "Report the budget left in this run: how many model turns and how much prompt time remain. " +
-      "Call it whenever you need to decide how much more work fits, and plan the remaining work against what it reports. " +
+      "It reports two lines, `Turns:` and `Time:`. " +
+      "Call it before deciding how much more work fits, and plan the remaining work against what it reports. " +
       "Calling it does not consume a turn: one turn is one model response plus its tool calls. " +
       "Prompt time is measured from the moment this run's prompt started. " +
       "This tool exists only when the agent that launched the run defines maxTurns and/or timeoutMs.",

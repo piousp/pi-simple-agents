@@ -5,7 +5,7 @@ import type { AgentConfig } from "./agents.ts";
 import { applyInvocationOverride } from "./agents.ts";
 import type { CallbackChannel } from "./background-jobs.ts";
 import { createSubagentBudgetTool } from "./budget.ts";
-import { createSubagentCallbackTool, answerOutcomeOfChannel, callbackHostOf, SUBAGENT_CALLBACK_TOOL_NAME, type CallbackToolHost, type LauncherQuestionEdge, type SessionQuestionEdge } from "./callback-tool.ts";
+import { createSubagentCallbackTool, answerOutcomeOfChannel, launcherAskOutcomeOfChannel, callbackHostOf, SUBAGENT_CALLBACK_TOOL_NAME, type CallbackToolHost, type LauncherQuestionEdge, type SessionQuestionEdge } from "./callback-tool.ts";
 import { resolveChildTools } from "./extension-binding.ts";
 import { runAgentViaSdk, type AgentRunResult, type RunAgentViaSdkOptions, type RunBudgetState } from "./run.ts";
 import type { ProgressTracker } from "./progress.ts";
@@ -107,6 +107,7 @@ function repairDanglingToolCalls(manager: { getEntries(): unknown[]; appendMessa
 function launcherEdgeOf(channel: CallbackChannel): LauncherQuestionEdge {
   return {
     ask: (question) => channel.ask(question),
+    askAndWait: async (question) => launcherAskOutcomeOfChannel(await channel.askAndWait(question)),
     answer: async (questionId, answer) => answerOutcomeOfChannel(channel.answer(questionId, answer)),
   };
 }

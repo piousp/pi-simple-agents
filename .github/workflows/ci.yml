@@ -1,0 +1,30 @@
+# Runs the checks on every push and pull request.
+#
+# Same node version and commands as the publish workflow, so a green run here
+# is the state the publish job expects. The package ships TypeScript sources
+# with no build step: typecheck and the unit suite are the whole gate.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
