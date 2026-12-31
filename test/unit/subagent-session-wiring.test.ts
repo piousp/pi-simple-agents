@@ -488,7 +488,14 @@ function fakeBudgetRunSession(toolNames: readonly string[]): unknown {
 
 interface CapturedSessionOptions {
   tools?: string[];
-  customTools?: Array<{ name: string }>;
+  customTools?: Array<{
+    name: string;
+    execute: (
+      toolCallId: string,
+      params: unknown,
+      signal?: unknown,
+    ) => Promise<{ content: Array<{ type: string; text?: string }>; isError?: boolean }>;
+  }>;
 }
 
 async function runCapturingSessionOptions(
@@ -568,4 +575,35 @@ test("runSingleTask: a per-call maxTurns override injects the budget tool on an 
 
   assert.ok(captured.customTools?.some((tool) => tool.name === "subagent_budget"));
   assert.ok(captured.tools?.includes("subagent_budget"));
+});
+
+// T9: the injected copy's ask is answered through the channel the job handed to
+// the run: the waiting ask is what the tool reaches, and the answer it resolves
+// with is the text the child's own call returns.
+test("runSingleTask: the injected callback tool ask resolves through the job channel waiting ask and hands the answer back", async () => {
+  const asked: string[] = [];
+  const channel = {
+    ask: () => "Q9999",
+    askAndWait: async (question: string) => {
+      asked.push(question);
+      return { kind: "answered", questionId: "Q1001", answer: "after 18:00" };
+    },
+    answer: () => ({ kind: "unknown-question", questionId: "Q1001" }),
+  } as unknown as CallbackChannel;
+
+  const captured = await runCapturingSessionOptions(
+    makeAgent({ tools: ["read"] }),
+    { agent: "scout", task: "ask me something" },
+    "callback-ask-call-a-1",
+    channel,
+  );
+
+  const callbackTool = (captured.customTools ?? []).find((tool) => tool.name === "subagent_callback");
+  assert.ok(callbackTool, "the injected copy is handed to the child session");
+
+  const result = await callbackTool!.execute("callback-ask-wiring", { action: "ask", question: "when may I deploy?" }, undefined);
+
+  assert.equal(result.isError, undefined);
+  assert.equal(result.content[0].text, "after 18:00");
+  assert.deepEqual(asked, ["when may I deploy?"]);
 });

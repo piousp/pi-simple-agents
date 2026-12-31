@@ -1,6 +1,6 @@
 import { Type } from "typebox";
 import type { AgentToolResult, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import type { AnswerQuestionResult, AskChildResult, ChannelAnswerResult } from "./background-jobs.ts";
+import type { AnswerQuestionResult, AskChildResult, ChannelAnswerResult, ChannelAskOutcome } from "./background-jobs.ts";
 import { SUBAGENT_CALLBACK_TOOL_NAME } from "./extension-binding.ts";
 import { errorToolResult } from "./format-results.ts";
 import { describeAskChildResult } from "./job-view.ts";
@@ -35,8 +35,16 @@ export interface SessionQuestionEdge {
 // through the per-job channel its own job handed to the run.
 export interface LauncherQuestionEdge {
   ask(question: string): string;
+  askAndWait(question: string): Promise<LauncherAskOutcome>;
   answer(questionId: string, answer: string): Promise<AnswerOutcome>;
 }
+
+// What one ask the asker waits on reports back to the tool: the answer the
+// launcher handed back, or the closure that ended the question under its own
+// wording.
+export type LauncherAskOutcome =
+  | { readonly kind: "answered"; readonly questionId: string; readonly answer: string }
+  | { readonly kind: "closed"; readonly questionId: string; readonly error: string };
 
 // The two edges the one tool body is parameterized by. A session registers the
 // tool with its own edge; the copy injected into a subagent carries the edge
@@ -149,6 +157,11 @@ export function answerOutcomeOfRegistry(result: AnswerQuestionResult): AnswerOut
   return { kind: "rejected", questionId: result.questionId, error: `the answer could not be delivered: ${result.error}` };
 }
 
+export function launcherAskOutcomeOfChannel(result: ChannelAskOutcome): LauncherAskOutcome {
+  if (result.kind === "answered") return { kind: "answered", questionId: result.questionId, answer: result.answer };
+  return { kind: "closed", questionId: result.questionId, error: closedQuestionError(result.questionId, result.outcome) };
+}
+
 // The same outcome for an ask of a direct child: the registry's own guard
 // chain, worded once in src/job-view.ts, is what the model reads as the error.
 export function askOutcomeOfRegistry(jobId: string, result: AskChildResult): AskOutcome {
@@ -161,6 +174,15 @@ export function askOutcomeOfRegistry(jobId: string, result: AskChildResult): Ask
 function askedResult(questionId: string): AgentToolResult<unknown> {
   return {
     content: [{ type: "text", text: `Asked question ${questionId}. The answer arrives later, as a message in this session.` }],
+    details: { questionId },
+  };
+}
+
+// The one result shape a waiting ask has: the answer is this call's own result,
+// so nothing about the question arrives later as a message.
+function waitedAnswerResult(questionId: string, answer: string): AgentToolResult<unknown> {
+  return {
+    content: [{ type: "text", text: answer }],
     details: { questionId },
   };
 }
@@ -189,7 +211,9 @@ async function askQuestion(
       'this session has no caller to ask: pass the job id of a direct child job in "to".',
     );
   }
-  return askedResult(launcher.ask(params.question));
+  const asked = await launcher.askAndWait(params.question);
+  if (asked.kind === "closed") return errorToolResult(asked.error);
+  return waitedAnswerResult(asked.questionId, asked.answer);
 }
 
 function answeredResult(questionId: string): AgentToolResult<unknown> {

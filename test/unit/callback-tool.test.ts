@@ -72,6 +72,9 @@ test("subagent_callback: wait together with to is a validation error and reaches
         edgeCalls += 1;
         return "Q1001";
       },
+      askAndWait: async () => {
+        throw new Error("no waiting ask is expected in this test");
+      },
       answer: async (questionId) => {
         edgeCalls += 1;
         return { kind: "unknown-question", questionId };
@@ -117,6 +120,9 @@ test("subagent_callback: wait on answer or a non-boolean wait is a validation er
         edgeCalls += 1;
         return "Q1001";
       },
+      askAndWait: async () => {
+        throw new Error("no waiting ask is expected in this test");
+      },
       answer: async (questionId) => {
         edgeCalls += 1;
         return { kind: "unknown-question", questionId };
@@ -146,16 +152,17 @@ test("subagent_callback: wait on answer or a non-boolean wait is a validation er
   assert.equal(edgeCalls, 0, "a malformed wait never opens or answers a question");
 });
 
-// T11: an ask with no target in an injected copy goes to the session that
-// launched the run, and the call comes back with the question id at once: the
-// answer arrives later, as a message, so nothing here waits for it.
-test("subagent_callback: ask with no target opens the question on the launcher edge and returns its id at once", async () => {
-  const asked: string[] = [];
+// T8: an ask with no target in an injected copy goes to the session that
+// launched the run and waits there: the answer the launcher hands back is that
+// same call's result, verbatim, and nothing about the question arrives later.
+test("subagent_callback: an ask with no target waits by default and the answer is that call's result verbatim", async () => {
+  const waited: string[] = [];
   const tool = createSubagentCallbackTool({
     launcher: {
-      ask: (question) => {
-        asked.push(question);
-        return "Q1001";
+      ask: () => "Q9999",
+      askAndWait: async (question) => {
+        waited.push(question);
+        return { kind: "answered", questionId: "Q1001", answer: "use the v2 schema" };
       },
       answer: async (questionId) => ({ kind: "unknown-question", questionId }),
     },
@@ -164,8 +171,9 @@ test("subagent_callback: ask with no target opens the question on the launcher e
   const result = await within(1_000, tool.execute("call-ask", { action: "ask", question: "which branch?" }, undefined, undefined, ctx));
 
   assert.equal(result.isError, undefined);
-  assert.match(textOf(result), /Q1001/);
-  assert.deepEqual(asked, ["which branch?"]);
+  assert.equal(textOf(result), "use the v2 schema");
+  assert.deepEqual(result.details, { questionId: "Q1001" });
+  assert.deepEqual(waited, ["which branch?"]);
 });
 
 // T12: a session that launched nothing has no caller to ask: the tool refuses
@@ -275,6 +283,9 @@ test("subagent_callback: answer tries the launcher edge first and reports the an
   const tool = createSubagentCallbackTool({
     launcher: {
       ask: () => "Q1001",
+      askAndWait: async () => {
+        throw new Error("no waiting ask is expected in this test");
+      },
       answer: async (questionId, answer) => {
         launcherCalls.push([questionId, answer]);
         return { kind: "answered", questionId };
@@ -306,6 +317,9 @@ test("subagent_callback: answer falls through to this session's own edge when th
   const tool = createSubagentCallbackTool({
     launcher: {
       ask: () => "Q1001",
+      askAndWait: async () => {
+        throw new Error("no waiting ask is expected in this test");
+      },
       answer: async (questionId) => {
         calls.push(`launcher:${questionId}`);
         return { kind: "unknown-question", questionId };
@@ -334,6 +348,9 @@ test("subagent_callback: answer with an id neither edge knows is an explicit err
   const tool = createSubagentCallbackTool({
     launcher: {
       ask: () => "Q1001",
+      askAndWait: async () => {
+        throw new Error("no waiting ask is expected in this test");
+      },
       answer: async (questionId) => ({ kind: "unknown-question", questionId }),
     },
     session: {
@@ -385,6 +402,9 @@ test("subagent_callback: a malformed call is refused before any edge is called",
       ask: () => {
         edgeCalls += 1;
         return "Q1001";
+      },
+      askAndWait: async () => {
+        throw new Error("no waiting ask is expected in this test");
       },
       answer: async (questionId) => {
         edgeCalls += 1;
