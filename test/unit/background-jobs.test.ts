@@ -1001,6 +1001,30 @@ test("shutdown: a waiting ask resolves as cancelled when the owning session ends
   await registry.whenIdle();
 });
 
+// T14: the answer to a waiting question is the result of that same call, so
+// nothing about it is written into the child's session.
+test("callback: a waiting question takes the answer as the call result and writes no subagent-answer message", async () => {
+  const { registry } = harness();
+  const { api, messages } = fakeLive();
+  const { job, d, io } = await startCallbackJob(registry, api);
+
+  const wait = io.callback.askAndWait("which file?");
+
+  const result = await registry.answerQuestion("Q1001", "use A");
+
+  assert.equal(result.kind, "answered");
+  assert.deepEqual(await settledWithin(1_000, wait), { kind: "answered", questionId: "Q1001", answer: "use A" });
+  assert.deepEqual(messages, [], "the answer is the waiting call's result: no message goes into the child's session");
+  assert.deepEqual(registry.get(job.id)?.callback, {
+    asked: 1,
+    answered: 1,
+    settled: [{ id: "Q1001", outcome: "answered" }],
+  });
+
+  d.resolve(sampleRunResult("scout", "x"));
+  await registry.whenIdle();
+});
+
 test("callback: a question carries its own minted id, its direction and its text in the snapshot", async () => {
   const { registry } = harness();
   const { job, io } = await startCallbackJob(registry);
