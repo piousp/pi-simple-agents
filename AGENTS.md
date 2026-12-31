@@ -22,7 +22,7 @@ npm run typecheck
 npm test
 ```
 
-There is no build step: `tsconfig.json` sets `noEmit` and the tests run the TypeScript directly. The publish workflow runs both commands before staging a release; there is no push or pull-request CI.
+There is no build step: `tsconfig.json` sets `noEmit` and the tests run the TypeScript directly. The `ci` workflow runs both commands on every push and pull request; the publish workflow repeats them before staging a release.
 
 `npm run test:e2e` drives a real pi session and is run by hand when a change touches subagent startup, the extension binding or MCP grace. `test/bench/` measures render and binding cost. Neither is part of the gate.
 
