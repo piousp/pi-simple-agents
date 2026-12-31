@@ -21,6 +21,45 @@ test("description: tells the child the tool is injected at startup even when its
   assert.match(tool.description, /whether or not the agent's own tool list names it/);
 });
 
+// The description is the model's only view of the wait contract before it
+// decides to call: an ask to the caller blocks by default, so a description
+// promising that no call waits would have the model plan around a call that
+// actually holds until the answer arrives.
+test("subagent_callback: the tool description states that an ask with no to waits for the answer inside the call, that wait false returns the id at once, and that an ask with to returns its id at once, and drops the retired no-call-waits sentence", () => {
+  const tool = createSubagentCallbackTool({});
+
+  assert.ok(
+    tool.description.includes('"ask" with no "to" waits for the answer inside the call: the answer is the result of that same call, verbatim.'),
+    `the description states the default wait: ${tool.description}`,
+  );
+  assert.ok(
+    tool.description.includes('Pass "wait": false there for the question id at once and the answer as a later message.'),
+    `the description names the escape from the default: ${tool.description}`,
+  );
+  assert.ok(
+    tool.description.includes('"ask" with "to" asks a direct child and returns the question id at once; "wait" is refused together with "to".'),
+    `the description states the child-ask direction: ${tool.description}`,
+  );
+  assert.doesNotMatch(tool.description, /no call waits/i);
+});
+
+// The action schema is read beside the description when the model builds its
+// call: a schema saying an ask returns its id at once would contradict the
+// blocking default and the wait field its own description states.
+test("subagent_callback: the action schema description names both halves of the cycle and no longer says an ask returns its id at once", () => {
+  const tool = createSubagentCallbackTool({});
+  const schema = tool.parameters as unknown as {
+    properties?: Record<string, { description?: string }>;
+  };
+  const actionDescription = schema.properties?.action?.description ?? "";
+
+  assert.equal(
+    actionDescription,
+    'Which half of the cycle this call is: "ask" opens a question and "answer" answers an open question by id.',
+  );
+  assert.doesNotMatch(actionDescription, /returns its id at once/);
+});
+
 // Every ask and every answer path hands the model the same result envelope: one
 // text block and the id of the question it names. Reading the module source,
 // that envelope is written once.

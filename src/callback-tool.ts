@@ -61,7 +61,7 @@ export type CallbackParams =
 export const SubagentCallbackParams = Type.Object({
   action: Type.Union([Type.Literal("ask"), Type.Literal("answer")], {
     description:
-      'Which half of the cycle this call is: "ask" opens a question and returns its id at once, "answer" answers an open question by id.',
+      'Which half of the cycle this call is: "ask" opens a question and "answer" answers an open question by id.',
   }),
   to: Type.Optional(Type.String({
     description: 'The job id of the direct child to ask. Required for "ask" from a top-level session; unused by "answer".',
@@ -248,7 +248,9 @@ export function createSubagentCallbackTool(host: CallbackToolHost): ToolDefiniti
     label: "Subagent callback",
     description:
       'Ask the agent that launched this subagent a question, or answer the one it asked you. ' +
-      '"ask" returns the question id at once: no call waits for an answer, which arrives later as a message in the asking session. ' +
+      '"ask" with no "to" waits for the answer inside the call: the answer is the result of that same call, verbatim. ' +
+      'Pass "wait": false there for the question id at once and the answer as a later message. ' +
+      '"ask" with "to" asks a direct child and returns the question id at once; "wait" is refused together with "to". ' +
       '"answer" answers an open question by the id its message carried. ' +
       "Every question carries a process-unique id, so several may be open at once: put every point you need into a single message, not several. " +
       "An unanswered question closes when its job settles or is cancelled, or when the session that owns it ends; there is no timeout to wait out \u2014 decide on your own with what you have. " +
