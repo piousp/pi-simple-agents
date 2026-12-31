@@ -16,7 +16,7 @@ test("SUBAGENT_BASE_DESCRIPTION: tells the model it's backgrounded and not to po
   assert.match(SUBAGENT_BASE_DESCRIPTION, /background/i);
   assert.match(SUBAGENT_BASE_DESCRIPTION, /job id/i);
   assert.match(SUBAGENT_BASE_DESCRIPTION, /delivered later/i);
-  assert.match(SUBAGENT_BASE_DESCRIPTION, /do not call this tool again to poll/i);
+  assert.match(SUBAGENT_BASE_DESCRIPTION, /\[NEVER\] call this tool again to poll/);
   assert.match(SUBAGENT_BASE_DESCRIPTION, /\/subagents/);
 });
 
@@ -97,7 +97,7 @@ test("SUBAGENT_JOB_DESCRIPTION: names all seven actions and the unlimited-interv
   }
   assert.match(SUBAGENT_JOB_DESCRIPTION, /no per-job cap/i);
   assert.match(SUBAGENT_JOB_DESCRIPTION, /read-only and always allowed/i);
-  assert.match(SUBAGENT_JOB_DESCRIPTION, /subagent tool/);
+  assert.match(SUBAGENT_JOB_DESCRIPTION, /`subagent` tool/);
   // The retired cap and the refusal sentence are gone.
   assert.doesNotMatch(SUBAGENT_JOB_DESCRIPTION, /once per job/i);
   assert.doesNotMatch(SUBAGENT_JOB_DESCRIPTION, /refused/i);

@@ -29,7 +29,7 @@ test("subagent_callback: the tool description states that an ask with no to wait
   const tool = createSubagentCallbackTool({});
 
   assert.ok(
-    tool.description.includes('"ask" with no "to" waits for the answer inside the call: the answer is the result of that same call, verbatim.'),
+    tool.description.includes('An "ask" with no "to" waits for the answer inside the call: the answer is the result of that same call, verbatim.'),
     `the description states the default wait: ${tool.description}`,
   );
   assert.ok(
@@ -37,10 +37,11 @@ test("subagent_callback: the tool description states that an ask with no to wait
     `the description names the escape from the default: ${tool.description}`,
   );
   assert.ok(
-    tool.description.includes('"ask" with "to" asks a direct child and returns the question id at once; "wait" is refused together with "to".'),
+    tool.description.includes('An "ask" with "to" asks a direct child and returns the question id at once; "wait" is refused together with "to".'),
     `the description states the child-ask direction: ${tool.description}`,
   );
   assert.doesNotMatch(tool.description, /no call waits/i);
+  assert.doesNotMatch(tool.description, /there is no timeout to wait out/i);
 });
 
 // The action schema is read beside the description when the model builds its

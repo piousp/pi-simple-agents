@@ -76,7 +76,7 @@ export const SubagentCallbackParams = Type.Object({
     description: 'The answer for "answer", delivered verbatim to whoever asked. Required for "answer".',
   })),
   wait: Type.Optional(Type.Boolean({
-    description: 'Whether the call waits for the answer. Defaults to true for an "ask" with no "to": the answer is the result of that same call. Pass false to get the question id at once and read the answer later as a message. Not valid together with "to" or on "answer".',
+    description: 'Whether the call waits for the answer. Defaults to true for an "ask" with no "to": the answer is the result of that same call. Pass false to get the question id at once and read the answer later as a message. Not valid together with "to" or on "answer"; invalid values are rejected.',
   })),
 });
 
@@ -248,12 +248,14 @@ export function createSubagentCallbackTool(host: CallbackToolHost): ToolDefiniti
     label: "Subagent callback",
     description:
       'Ask the agent that launched this subagent a question, or answer the one it asked you. ' +
-      '"ask" with no "to" waits for the answer inside the call: the answer is the result of that same call, verbatim. ' +
+      'An "ask" with no "to" waits for the answer inside the call: the answer is the result of that same call, verbatim. ' +
       'Pass "wait": false there for the question id at once and the answer as a later message. ' +
-      '"ask" with "to" asks a direct child and returns the question id at once; "wait" is refused together with "to". ' +
-      '"answer" answers an open question by the id its message carried. ' +
-      "Every question carries a process-unique id, so several may be open at once: put every point you need into a single message, not several. " +
-      "An unanswered question closes when its job settles or is cancelled, or when the session that owns it ends; there is no timeout to wait out \u2014 decide on your own with what you have. " +
+      'An "ask" with "to" asks a direct child and returns the question id at once; "wait" is refused together with "to". ' +
+      'An "answer" answers an open question by the id its message carried. ' +
+      'Every question carries a process-unique id, so several may be open at once. ' +
+      'Put every point you need into a single message, not several: one id answers one question. ' +
+      "No timeout of its own bounds the wait. " +
+      "An unanswered question closes when its job settles, is cancelled, or the session that owns it ends; decide on your own with what you have. " +
       "This tool is injected into every subagent session at startup, whether or not the agent's own tool list names it: treat it as part of the launch contract, not as an optional tool of your role.",
     parameters: SubagentCallbackParams,
     execute: async (_toolCallId, rawParams) => {
