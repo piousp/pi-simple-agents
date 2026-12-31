@@ -72,6 +72,23 @@ test("SUBAGENT_BASE_DESCRIPTION: says subagent_callback carries ask and answer i
   assert.doesNotMatch(SUBAGENT_BASE_DESCRIPTION, /answer it with `subagent_job`/);
 });
 
+// The model learns the wait contract from the two tool descriptions it reads:
+// an ask to the caller waits for the answer in that call, wait: false returns
+// the question id at once, and wait never travels with to.
+test("SUBAGENT_BASE_DESCRIPTION and SUBAGENT_JOB_DESCRIPTION: an ask to the caller waits for the answer in the call, wait false returns the id at once, and wait is refused with to", () => {
+  assert.match(SUBAGENT_BASE_DESCRIPTION, /A subagent's `ask` waits for your answer inside that call/);
+  assert.match(SUBAGENT_BASE_DESCRIPTION, /`ask` takes an optional `wait`/);
+  assert.match(SUBAGENT_BASE_DESCRIPTION, /it defaults to true when a subagent asks you/);
+  assert.match(SUBAGENT_BASE_DESCRIPTION, /`wait: false` there returns the question id at once/);
+  assert.match(SUBAGENT_BASE_DESCRIPTION, /`wait` is refused together with `to`/);
+  // The non-blocking-everywhere wording the wait contract retires.
+  assert.doesNotMatch(SUBAGENT_BASE_DESCRIPTION, /nothing waits/i);
+
+  assert.match(SUBAGENT_JOB_DESCRIPTION, /A question is asked and answered only through `subagent_callback`/);
+  assert.match(SUBAGENT_JOB_DESCRIPTION, /a subagent's `ask` waits for your answer inside that call/);
+  assert.match(SUBAGENT_JOB_DESCRIPTION, /`wait: false` returns its question id at once/);
+});
+
 // The job tool's own description is what the model reads when it decides
 // between a read-only look and an intervention.
 test("SUBAGENT_JOB_DESCRIPTION: names all seven actions and the unlimited-intervention rule", () => {

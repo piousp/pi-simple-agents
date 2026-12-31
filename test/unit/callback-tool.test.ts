@@ -41,11 +41,11 @@ async function within<T>(ms: number, work: Promise<T>): Promise<T> {
   }
 }
 
-// T10: the definition is the model's whole view of this tool — the name it
+// T5: the definition is the model's whole view of this tool — the name it
 // calls, the label the host renders, the description it reads before deciding
 // to call, and the schema its arguments are validated against before execute
 // runs. All four are public surface, so all four are pinned here.
-test("subagent_callback: the definition keeps the tool name and declares action, to, question, id and answer, with no timeout", () => {
+test("subagent_callback: the definition exposes wait beside action, to, question, id and answer, and still no timeout", () => {
   const tool = createSubagentCallbackTool({});
   const schema = tool.parameters as unknown as {
     properties?: Record<string, unknown>;
@@ -55,9 +55,95 @@ test("subagent_callback: the definition keeps the tool name and declares action,
   assert.equal(tool.name, "subagent_callback");
   assert.ok(tool.label.trim().length > 0, "the host renders this label");
   assert.ok(tool.description.trim().length > 0, "the model decides when to call from this description");
-  assert.deepEqual(Object.keys(schema.properties ?? {}).sort(), ["action", "answer", "id", "question", "to"]);
+  assert.deepEqual(Object.keys(schema.properties ?? {}).sort(), ["action", "answer", "id", "question", "to", "wait"]);
   assert.deepEqual([...(schema.required ?? [])], ["action"], "only action is required: the rest belong to one action or the other");
   assert.equal("timeoutMs" in (schema.properties ?? {}), false, "the tool carries no timeout to configure");
+});
+
+// T6: `wait` is a rule about the caller's own ask. A question put to a direct
+// child job returns its id at once by construction, so a call asking to wait
+// on it would promise a wait that never happens: the pair is refused in the
+// validator and no edge ever sees the call.
+test("subagent_callback: wait together with to is a validation error and reaches no edge", async () => {
+  let edgeCalls = 0;
+  const tool = createSubagentCallbackTool({
+    launcher: {
+      ask: () => {
+        edgeCalls += 1;
+        return "Q1001";
+      },
+      answer: async (questionId) => {
+        edgeCalls += 1;
+        return { kind: "unknown-question", questionId };
+      },
+    },
+    session: {
+      askChild: async (jobId) => {
+        edgeCalls += 1;
+        return { ok: false, error: `no job ${jobId} in this session` };
+      },
+      answerChildQuestion: async (questionId) => {
+        edgeCalls += 1;
+        return { kind: "unknown-question", questionId };
+      },
+    },
+  });
+
+  const result = await tool.execute(
+    "call-wait-to",
+    { action: "ask", to: "S1002", question: "which schema?", wait: false },
+    undefined,
+    undefined,
+    ctx,
+  );
+
+  assert.equal(result.isError, true);
+  assert.equal(
+    textOf(result),
+    '"wait" is only valid for an ask with no "to": a question put to a direct child job returns its id at once.',
+  );
+  assert.equal(edgeCalls, 0, "the refusal happens before any edge is asked");
+});
+
+// T7: the other two ways `wait` is malformed. It belongs to "ask" alone, so an
+// answer carrying it is refused; and a value that is neither true nor false
+// cannot say whether the call waits, so it is refused too. Both wordings are
+// literals here, not computed, and neither call reaches an edge.
+test("subagent_callback: wait on answer or a non-boolean wait is a validation error and reaches no edge", async () => {
+  let edgeCalls = 0;
+  const tool = createSubagentCallbackTool({
+    launcher: {
+      ask: () => {
+        edgeCalls += 1;
+        return "Q1001";
+      },
+      answer: async (questionId) => {
+        edgeCalls += 1;
+        return { kind: "unknown-question", questionId };
+      },
+    },
+    session: {
+      askChild: async (jobId) => {
+        edgeCalls += 1;
+        return { ok: false, error: `no job ${jobId} in this session` };
+      },
+      answerChildQuestion: async (questionId) => {
+        edgeCalls += 1;
+        return { kind: "unknown-question", questionId };
+      },
+    },
+  });
+
+  const malformed: Array<{ params: Record<string, unknown>; wording: string }> = [
+    { params: { action: "answer", id: "Q1001", answer: "yes", wait: true }, wording: '"wait" is only valid for action "ask".' },
+    { params: { action: "ask", question: "x", wait: "yes" }, wording: '"wait" must be true or false.' },
+  ];
+  for (const { params, wording } of malformed) {
+    const result = await tool.execute("call-wait-malformed", params as never, undefined, undefined, ctx);
+    assert.equal(result.isError, true, `expected an error for ${JSON.stringify(params)}`);
+    assert.equal(textOf(result), wording);
+  }
+  assert.equal(edgeCalls, 0, "a malformed wait never opens or answers a question");
 });
 
 // T11: an ask with no target in an injected copy goes to the session that

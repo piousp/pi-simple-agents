@@ -900,6 +900,107 @@ function openQuestion(io: JobIo, question: string): string {
   return io.callback.ask(question);
 }
 
+// A wait that never settles would hang the runner instead of failing the
+// test, so a wait is awaited through this real-time budget: one still open
+// after it comes back as "never settled" for the assertion to report.
+async function settledWithin<T>(ms: number, wait: Promise<T>): Promise<T | "never settled"> {
+  let timer: NodeJS.Timeout | undefined;
+  const guard = new Promise<"never settled">((resolve) => {
+    timer = setTimeout(() => resolve("never settled"), ms);
+  });
+  try {
+    return await Promise.race([wait, guard]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// T1: an ask whose asker waits is an open question like any other, and the
+// answer that settles it is what the wait resolves with.
+test("callback: an ask that waits keeps the job running and resolves with the answer once the caller answers", async () => {
+  const { registry } = harness();
+  const { job, d, io } = await startCallbackJob(registry);
+
+  const wait = io.callback.askAndWait("which file?");
+
+  assert.deepEqual(registry.get(job.id)?.callback, {
+    asked: 1,
+    answered: 0,
+    pending: [{ id: "Q1001", question: "which file?", askedAt: 1_000, direction: "from-child" }],
+  });
+  assert.equal(registry.get(job.id)?.state.status, "running");
+
+  const result = await registry.answerQuestion("Q1001", "use A");
+
+  assert.equal(result.kind, "answered");
+  assert.deepEqual(await wait, { kind: "answered", questionId: "Q1001", answer: "use A" });
+
+  d.resolve(sampleRunResult("scout", "x"));
+  await registry.whenIdle();
+});
+
+// T2: a cancel closes the waiting question under the outcome of the job that
+// died under it, and the wait resolves with that closure.
+test("cancel: a waiting ask resolves with the closure and the question is recorded cancelled", async () => {
+  const { registry } = harness();
+  const { job, d, io } = await startCallbackJob(registry);
+
+  const wait = io.callback.askAndWait("which file?");
+
+  assert.equal(registry.cancel(job.id).kind, "cancelling");
+
+  assert.deepEqual(await settledWithin(1_000, wait), { kind: "closed", questionId: "Q1001", outcome: "cancelled" });
+  assert.deepEqual(registry.get(job.id)?.callback, {
+    asked: 1,
+    answered: 0,
+    settled: [{ id: "Q1001", outcome: "cancelled" }],
+  });
+
+  d.resolve(sampleRunResult("scout", "x"));
+  await registry.whenIdle();
+});
+
+// T3: a job that settles with the question still open resolves the wait under
+// the outcome a settled job gives its open questions.
+test("callback: a waiting ask resolves with the closure when its job settles without an answer", async () => {
+  const { registry } = harness();
+  const { job, d, io } = await startCallbackJob(registry);
+
+  const wait = io.callback.askAndWait("which file?");
+
+  d.resolve(sampleRunResult("scout", "x"));
+  await registry.whenIdle();
+
+  assert.deepEqual(await settledWithin(1_000, wait), { kind: "closed", questionId: "Q1001", outcome: "closed" });
+  assert.deepEqual(registry.get(job.id)?.callback, {
+    asked: 1,
+    answered: 0,
+    settled: [{ id: "Q1001", outcome: "closed" }],
+  });
+});
+
+// T4: the session that owns a waiting question going away closes it under the
+// cancelled ending of a shutdown, and an answer arriving afterwards is refused
+// with that same ending.
+test("shutdown: a waiting ask resolves as cancelled when the owning session ends and a late answer is refused with that closure", async () => {
+  const { registry } = harness();
+  const { d, io } = await startCallbackJob(registry);
+
+  const wait = io.callback.askAndWait("which file?");
+
+  registry.shutdown();
+
+  assert.deepEqual(await settledWithin(1_000, wait), { kind: "closed", questionId: "Q1001", outcome: "cancelled" });
+
+  const late = await registry.answerQuestion("Q1001", "yes");
+
+  assert.equal(late.kind, "closed");
+  if (late.kind === "closed") assert.equal(late.outcome, "cancelled");
+
+  d.resolve(sampleRunResult("scout", "x"));
+  await registry.whenIdle();
+});
+
 test("callback: a question carries its own minted id, its direction and its text in the snapshot", async () => {
   const { registry } = harness();
   const { job, io } = await startCallbackJob(registry);

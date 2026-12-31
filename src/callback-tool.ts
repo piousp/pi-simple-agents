@@ -47,7 +47,7 @@ export interface CallbackToolHost {
 }
 
 export type CallbackParams =
-  | { readonly action: "ask"; readonly question: string; readonly to?: string }
+  | { readonly action: "ask"; readonly question: string; readonly to?: string; readonly wait?: boolean }
   | { readonly action: "answer"; readonly id: string; readonly answer: string };
 
 export const SubagentCallbackParams = Type.Object({
@@ -66,6 +66,9 @@ export const SubagentCallbackParams = Type.Object({
   })),
   answer: Type.Optional(Type.String({
     description: 'The answer for "answer", delivered verbatim to whoever asked. Required for "answer".',
+  })),
+  wait: Type.Optional(Type.Boolean({
+    description: 'Whether the call waits for the answer. Defaults to true for an "ask" with no "to": the answer is the result of that same call. Pass false to get the question id at once and read the answer later as a message. Not valid together with "to" or on "answer".',
   })),
 });
 
@@ -86,16 +89,26 @@ export function validateCallbackParams(raw: unknown): ValidationResult<CallbackP
     if (fields.to !== undefined && !isNotBlank(fields.to)) {
       return { ok: false, error: '"to" must be the job id of a direct child job.' };
     }
+    if (fields.wait !== undefined && typeof fields.wait !== "boolean") {
+      return { ok: false, error: '"wait" must be true or false.' };
+    }
+    if (fields.wait !== undefined && fields.to !== undefined) {
+      return { ok: false, error: '"wait" is only valid for an ask with no "to": a question put to a direct child job returns its id at once.' };
+    }
     return {
       ok: true,
       value: {
         action: "ask",
         question: fields.question,
         ...(fields.to === undefined ? {} : { to: fields.to }),
+        ...(fields.wait === undefined ? {} : { wait: fields.wait }),
       },
     };
   }
   if (fields.action === "answer") {
+    if (fields.wait !== undefined) {
+      return { ok: false, error: '"wait" is only valid for action "ask".' };
+    }
     if (!isNotBlank(fields.id)) {
       return { ok: false, error: '"id" must be the question id to answer, exactly as the question message carried it.' };
     }
