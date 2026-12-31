@@ -4071,6 +4071,85 @@ test("wiring: the child run own timeoutMs closes a waiting ask and the call retu
   await waitUntil(() => completionMessagesOf(pi, jobId).length > 0);
 });
 
+// T13 of the wait plan: `wait: false` is the child's escape from that default.
+// Its call comes back with the question id at once while the job keeps
+// running, and the parent's answer then reaches the child's own session as a
+// single subagent-answer message.
+test("wiring: a child asking with wait false gets the id at once and the parent answer arrives as a subagent-answer message", async (t) => {
+  const fixture = makeAgentFixture(t);
+  writeFixtureAgent(fixture, "wiring-callback-nowait", [
+    "name: wiring-callback-nowait",
+    "description: fixture agent that asks its parent without waiting",
+    "tools: [subagent]",
+  ]);
+  const pi = makeFakePi();
+  const askedResults: string[] = [];
+  const delivered: Array<{ message: unknown; options: unknown }> = [];
+  let unblock: (() => void) | undefined;
+  const createSession = async (options: Record<string, unknown>) => {
+    const customTools = (options.customTools ?? []) as Array<{
+      name: string;
+      execute: (id: string, params: unknown, signal: unknown) => Promise<{ content: Array<{ type: string; text: string }> }>;
+    }>;
+    const { session } = hangingStreamingSession();
+    (session as any).sendCustomMessage = async (message: unknown, sendOptions: unknown) => {
+      delivered.push({ message, options: sendOptions });
+    };
+    (session as any).prompt = () => new Promise<void>((resolve) => {
+      unblock = resolve;
+      void customTools.find((tool) => tool.name === "subagent_callback")!
+        .execute("callback-ask-nowait", { action: "ask", question: "may I deploy now?", wait: false }, undefined)
+        .then((result) => askedResults.push(result.content[0].text));
+    });
+    return { session };
+  };
+  await extensionFactory(pi as unknown as ExtensionAPI, undefined, createSession, fixture.paths);
+
+  const registered = pi.tools.get("subagent_callback");
+  assert.ok(registered, "the session registers subagent_callback with its own session edge");
+
+  const launched = await pi.tool.execute("call-register-nowait", { agent: "wiring-callback-nowait", task: "ask me first" }, undefined, undefined, fakeExecuteCtx({ cwd: fixture.cwd }));
+  const jobId = (launched.details as { jobId: string }).jobId;
+
+  const questionMessages = () => pi.sentMessages.filter(
+    (sent) => (sent.message as { customType?: string }).customType === SUBAGENT_QUESTION_MESSAGE_TYPE,
+  );
+  await waitUntil(() => questionMessages().length === 1);
+  const questionId = (questionMessages()[0].message as { details: { questionId: string } }).details.questionId;
+
+  await waitUntil(() => askedResults.length === 1);
+  assert.match(
+    askedResults[0],
+    new RegExp(questionId),
+    "the child's call comes back with the question id while the question is still open",
+  );
+  assert.equal(completionMessagesOf(pi, jobId).length, 0, "the job is still running: nothing about its result is delivered yet");
+
+  const answer = await registered.execute(
+    "callback-answer-nowait",
+    { action: "answer", id: questionId, answer: "yes, deploy after 18:00" },
+    undefined,
+    undefined,
+    fakeExecuteCtx({ cwd: fixture.cwd }),
+  );
+  assert.equal(answer.isError, undefined);
+
+  await waitUntil(() => delivered.length === 1);
+  const answerMessage = delivered[0].message as {
+    customType: string;
+    content: string;
+    details: { jobId: string; questionId: string; direction: string; answer: string };
+  };
+  assert.equal(answerMessage.customType, SUBAGENT_ANSWER_MESSAGE_TYPE);
+  assert.equal(answerMessage.details.questionId, questionId);
+  assert.equal(answerMessage.details.answer, "yes, deploy after 18:00");
+  assert.match(answerMessage.content, /yes, deploy after 18:00/);
+  assert.equal(delivered.length, 1, "the answer is written into the child's session exactly once");
+
+  unblock?.();
+  await waitUntil(() => completionMessagesOf(pi, jobId).length > 0);
+});
+
 // T26: the return leg of the ask: one `subagent-question` message per open
 // question, carrying the id the answer will name and the wake-up delivery
 // options, while a job whose child never asks contributes nothing.

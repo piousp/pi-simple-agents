@@ -189,7 +189,7 @@ function waitedAnswerResult(questionId: string, answer: string): AgentToolResult
 
 async function askQuestion(
   host: CallbackToolHost,
-  params: { question: string; to?: string },
+  params: { question: string; to?: string; wait?: boolean },
 ): Promise<AgentToolResult<unknown>> {
   // A target names a direct child job of this session: the question goes into
   // that child's live session, and the id comes back at once like any other
@@ -211,6 +211,7 @@ async function askQuestion(
       'this session has no caller to ask: pass the job id of a direct child job in "to".',
     );
   }
+  if (params.wait === false) return askedResult(launcher.ask(params.question));
   const asked = await launcher.askAndWait(params.question);
   if (asked.kind === "closed") return errorToolResult(asked.error);
   return waitedAnswerResult(asked.questionId, asked.answer);

@@ -176,6 +176,38 @@ test("subagent_callback: an ask with no target waits by default and the answer i
   assert.deepEqual(waited, ["which branch?"]);
 });
 
+// T12 of the wait plan: `wait: false` is the escape from that default. The
+// question still opens on the launcher edge, but the call comes back with its
+// id straight away and the answer is left to arrive as a message.
+test("subagent_callback: wait false on an ask with no target returns the question id at once", async () => {
+  const asked: string[] = [];
+  const waited: string[] = [];
+  const tool = createSubagentCallbackTool({
+    launcher: {
+      ask: (question) => {
+        asked.push(question);
+        return "Q1001";
+      },
+      askAndWait: async (question) => {
+        waited.push(question);
+        return { kind: "answered", questionId: "Q1001", answer: "use the v2 schema" };
+      },
+      answer: async (questionId) => ({ kind: "unknown-question", questionId }),
+    },
+  });
+
+  const result = await within(
+    1_000,
+    tool.execute("call-ask-nowait", { action: "ask", question: "which branch?", wait: false }, undefined, undefined, ctx),
+  );
+
+  assert.equal(result.isError, undefined);
+  assert.match(textOf(result), /Q1001/);
+  assert.deepEqual(result.details, { questionId: "Q1001" });
+  assert.deepEqual(asked, ["which branch?"]);
+  assert.deepEqual(waited, [], "wait false never blocks the call on the launcher edge");
+});
+
 // T12: a session that launched nothing has no caller to ask: the tool refuses
 // and names the way out — the `to` field with a direct child job id — rather
 // than opening a question nobody will ever see.
